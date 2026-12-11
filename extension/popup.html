@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8">
+  <title>ChatCMD Bridge</title>
+  <style>
+    * { box-sizing: border-box; }
+    body {
+      font: 12.5px/1.45 system-ui, -apple-system, sans-serif;
+      width: 355px;
+      margin: 0;
+      padding: 12px;
+      background: #12151c;
+      color: #e2e8f0;
+    }
+    .header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+    }
+    .brand { font-weight: 700; font-size: 14px; display: flex; align-items: center; gap: 6px; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: #64748b; display: inline-block; }
+    .dot.ok { background: #10b981; box-shadow: 0 0 6px rgba(16,185,129,.7); }
+    .dot.err { background: #ef4444; }
+    .link-btn {
+      font-size: 11px;
+      padding: 3px 8px;
+      border-radius: 6px;
+      border: 1px solid #2d3446;
+      background: #1a1f2c;
+      color: #93c5fd;
+      cursor: pointer;
+    }
+    .link-btn:hover { background: #242b3d; }
+    .banner {
+      display: none;
+      background: rgba(245,158,11,.14);
+      border: 1px solid rgba(245,158,11,.45);
+      color: #fcd34d;
+      border-radius: 7px;
+      padding: 7px 9px;
+      font-size: 11.5px;
+      margin-bottom: 9px;
+    }
+    .banner.show { display: block; }
+    .card {
+      background: #181c26;
+      border: 1px solid #262c3d;
+      border-radius: 8px;
+      padding: 10px;
+      margin-bottom: 9px;
+    }
+    .tab-meta {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-bottom: 8px;
+    }
+    .pill {
+      font-size: 10.5px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: #232938;
+      color: #94a3b8;
+      border: 1px solid #31394f;
+      white-space: nowrap;
+    }
+    .pill.ok { background: rgba(16,185,129,.15); color: #34d399; border-color: rgba(16,185,129,.35); }
+    .pill.pin { background: rgba(245,158,11,.15); color: #fbbf24; border-color: rgba(245,158,11,.35); }
+    .slug { font-family: ui-monospace, monospace; font-size: 11px; color: #94a3b8; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 150px; }
+    button.primary {
+      width: 100%;
+      padding: 8px 10px;
+      border-radius: 7px;
+      border: 1px solid #3b82f6;
+      background: #2563eb;
+      color: #fff;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    button.primary:hover { background: #1d4ed8; }
+    button:disabled { cursor: wait; opacity: .55; }
+    .route-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-top: 7px;
+      padding: 5px 7px;
+      border-radius: 6px;
+      background: #12151c;
+      border: 1px solid #242b3d;
+    }
+    .mono-meta { font-family: ui-monospace, monospace; font-size: 11px; color: #cbd5e1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .toggle-row {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 6px 0;
+    }
+    .toggle-row + .toggle-row {
+      border-top: 1px solid #242a3a;
+      margin-top: 4px;
+      padding-top: 8px;
+    }
+    .toggle-title { font-weight: 600; font-size: 12px; color: #f1f5f9; }
+    .toggle-desc { font-size: 11px; color: #94a3b8; margin-top: 2px; }
+    input[type="checkbox"] {
+      width: 16px;
+      height: 16px;
+      margin-top: 2px;
+      accent-color: #2563eb;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    .section-label { font-size: 11px; font-weight: 600; color: #94a3b8; margin-bottom: 5px; display: flex; justify-content: space-between; align-items: center; }
+    .row { display: flex; gap: 6px; align-items: center; }
+    .row + .row { margin-top: 6px; }
+    select {
+      flex: 1;
+      min-width: 0;
+      padding: 5px 7px;
+      border-radius: 6px;
+      border: 1px solid #2e3548;
+      background: #12151c;
+      color: #e2e8f0;
+      font-size: 11.5px;
+    }
+    .mini-btn {
+      padding: 5px 8px;
+      border-radius: 6px;
+      border: 1px solid #2e3548;
+      background: #222836;
+      color: #e2e8f0;
+      font-size: 11px;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .mini-btn:hover { background: #2d3548; }
+    .mini-btn.danger { color: #fca5a5; border-color: rgba(239,68,68,.35); }
+    #status { margin-top: 7px; font-size: 11.5px; min-height: 16px; word-break: break-word; color: #94a3b8; }
+    #status.ok { color: #34d399; }
+    #status.err { color: #f87171; }
+    .footer { font-size: 10.5px; color: #64748b; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  </style>
+</head>
+<body>
+  <div class="header">
+    <div class="brand"><span id="bridgeDot" class="dot"></span>ChatCMD Bridge</div>
+    <button id="openPanel" class="link-btn" type="button">Mở Panel ↗</button>
+  </div>
+
+  <div id="multiBanner" class="banner"></div>
+
+  <div class="card">
+    <div class="tab-meta">
+      <span id="providerPill" class="pill">WEB</span>
+      <span id="tabSlug" class="slug">—</span>
+      <span id="connPill" class="pill">Chưa kết nối</span>
+    </div>
+    <button id="connect" class="primary" type="button">Connect &amp; verify</button>
+    <div class="route-row">
+      <span class="mono-meta" id="routeMeta">routeKey: —</span>
+      <button id="copyRouteKey" class="mini-btn" type="button" style="padding:2px 7px">Copy</button>
+    </div>
+    <div id="status" role="status"></div>
+  </div>
+
+  <div class="card">
+    <div class="toggle-row">
+      <div>
+        <div class="toggle-title">Continuous mode (Chat liên tục)</div>
+        <div class="toggle-desc">Bật = Chat liên tục. Tắt = Task mode (không giới hạn tool call, không treo 120s).</div>
+      </div>
+      <input id="chkContinuous" type="checkbox">
+    </div>
+    <div class="toggle-row">
+      <div>
+        <div class="toggle-title">Ghim định tuyến (Pin routing)</div>
+        <div class="toggle-desc">Giữ cố định routing vào hội thoại này (hoạt động cả khi AUTO_ADOPT=0).</div>
+      </div>
+      <input id="chkPin" type="checkbox">
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="section-label">
+      <span>Connector Slot (Multi-chat tất định)</span>
+      <span id="slotBadge" class="pill">Chưa gán</span>
+    </div>
+    <div class="row">
+      <select id="slotSelect"></select>
+      <button id="assignSlot" class="mini-btn" type="button">Gán Slot</button>
+      <button id="clearSlot" class="mini-btn danger" type="button" title="Gỡ slot đang chọn">Gỡ</button>
+      <button id="copySlotUrl" class="mini-btn" type="button">Copy Path</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="section-label">
+      <span>Hội thoại (chọn để xem/điều chỉnh)</span>
+      <span id="convCount">0</span>
+    </div>
+    <div class="row">
+      <select id="convList"><option value="">Đang tải…</option></select>
+      <button id="pinSelected" class="mini-btn" type="button">Ghim</button>
+      <button id="stopSelected" class="mini-btn" type="button" title="Dừng wait đang treo">Stop</button>
+    </div>
+    <div class="row">
+      <button id="verifyAll" class="mini-btn" type="button" style="flex:1">Verify all open chats</button>
+      <button id="releaseTabs" class="mini-btn" type="button" title="Nhả autoDiscardable các tab nền để tiết kiệm RAM">Nhả tab nền</button>
+    </div>
+  </div>
+
+  <div class="footer" id="workspaceFoot">Workspace: —</div>
+  <script src="popup.js"></script>
+</body>
+</html>

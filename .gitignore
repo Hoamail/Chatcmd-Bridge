@@ -1,0 +1,23 @@
+# Secrets & tokens
+.env
+**/.env
+.token
+**/.token
+
+# Runtime state & logs
+server/state.json
+server/telegram-turns.json
+*.log
+**/*.log
+*.tmp
+
+# Backups & caches
+*.bak*
+**/*.bak*
+__pycache__/
+**/__pycache__/
+node_modules/
+
+# User data / inbox / research artifacts
+inbox/
+research/
