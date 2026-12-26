@@ -1,6 +1,8 @@
-// Developer productivity tools for ChatCMD Bridge:
-// - Direction 1: fs_edit_patch, fs_grep, fs_read_batch
-// - Direction 2: smart output truncation for shell_run + background process manager (proc_start, proc_tail, proc_stop, proc_list)
+// Developer productivity tools for ChatCMD Bridge (v0.5.0):
+// - Security: symlink-safe workspacePath + sensitive credential denylist
+// - Filesystem: fs_edit_patch, fs_grep, fs_read_batch, inline image reading, code_outline, edit_and_check
+// - Shell & Processes: smart output truncation for shell_run + proc_start/tail/stop/list
+// - Context & Speed: session_memory (server-side RAM scratchpad) + code_execute (isolated Node VM Code Mode)
 // Zero external dependencies. Node >= 20.
 
 import crypto from 'node:crypto';
@@ -8,15 +10,148 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 import { exec, execFile, spawn } from 'node:child_process';
 
 const MAX_SAVED_LOGS = 120;
 const DEFAULT_SHELL_MAX_CHARS = 12000;
 const MAX_PROCS = 40;
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const MAX_OUTLINE_BYTES = 48 * 1024;
+
+// Session memory limits (keeps chatcmd-bridge.service well within MemoryMax=1G)
+const MEM_MAX_SCOPES = 50;
+const MEM_MAX_KEYS_PER_SCOPE = 64;
+const MEM_MAX_ENTRY_BYTES = 256 * 1024;
+const MEM_MAX_SCOPE_BYTES = 2 * 1024 * 1024;
+const MEM_TTL_MS = 2 * 60 * 60 * 1000;
+
+// Code Mode limits
+const CODE_MAX_CONCURRENT = 4;
+const CODE_MAX_TOOL_CALLS = 64;
+const CODE_DEFAULT_TIMEOUT_MS = 30000;
+const CODE_MAX_TIMEOUT_MS = 90000;
+const CODE_MAX_RESULT_CHARS = 24000;
+const CODE_MAX_LOG_CHARS = 8000;
+
+const IMAGE_MIME_BY_EXT = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp'
+};
+
+const SENSITIVE_HOME_RELATIVES = [
+  '.ssh',
+  '.gnupg',
+  '.aws',
+  '.kube',
+  '.docker',
+  '.azure',
+  '.password-store',
+  path.join('.config', 'gh'),
+  path.join('.config', 'gcloud'),
+  path.join('.config', 'op'),
+  path.join('.local', 'share', 'keyrings'),
+  '.netrc',
+  '.git-credentials',
+  '.pypirc',
+  '.npmrc'
+];
+
+const SKIP_DIRS = new Set([
+  '.git',
+  'node_modules',
+  '__pycache__',
+  '.venv',
+  'venv',
+  'dist',
+  'build',
+  'target',
+  '.next',
+  '.cache',
+  '.wrangler',
+  'vendor'
+]);
+
+function realpathNearest(targetPath) {
+  const abs = path.resolve(targetPath);
+  const missingSegments = [];
+  let cur = abs;
+  while (true) {
+    try {
+      const real = fs.realpathSync(cur);
+      return missingSegments.length ? path.join(real, ...missingSegments.reverse()) : real;
+    } catch {
+      const parent = path.dirname(cur);
+      if (parent === cur) return abs;
+      missingSegments.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+function isSameOrInside(candidate, root) {
+  return candidate === root || candidate.startsWith(root + path.sep);
+}
+
+export function isSensitivePath(absPath, { homeDir = os.homedir(), bridgeServerDir = null } = {}) {
+  const real = realpathNearest(absPath);
+  const realHome = realpathNearest(homeDir);
+  for (const rel of SENSITIVE_HOME_RELATIVES) {
+    const blocked = path.join(realHome, rel);
+    if (isSameOrInside(real, blocked)) {
+      return `access denied to sensitive path (~/${rel})`;
+    }
+  }
+  if (bridgeServerDir) {
+    const realSrv = realpathNearest(bridgeServerDir);
+    for (const secretFile of ['.env', '.token']) {
+      if (real === path.join(realSrv, secretFile)) {
+        return `access denied to bridge secret (${secretFile})`;
+      }
+    }
+  }
+  return null;
+}
+
+export function resolveSafeWorkspacePath(relative, { WORKSPACE, homeDir = os.homedir(), bridgeServerDir = null }) {
+  if (typeof relative !== 'string' || relative.includes('\0')) throw new Error('invalid path');
+  const abs = path.resolve(WORKSPACE, relative || '.');
+  const realWs = realpathNearest(WORKSPACE);
+  const realTarget = realpathNearest(abs);
+  if (!isSameOrInside(realTarget, realWs)) {
+    throw new Error('path is outside the workspace');
+  }
+  const sensitiveReason = isSensitivePath(realTarget, { homeDir, bridgeServerDir });
+  if (sensitiveReason) {
+    throw new Error(sensitiveReason);
+  }
+  return realTarget;
+}
+
+export async function readImageIfSupported(filePath) {
+  const ext = path.extname(filePath).toLowerCase();
+  const mimeType = IMAGE_MIME_BY_EXT[ext];
+  if (!mimeType) return null;
+  const st = await fsp.stat(filePath);
+  if (st.size > MAX_IMAGE_BYTES) {
+    throw new Error(`image file exceeds 5 MB inline limit (${st.size} bytes): ${filePath}`);
+  }
+  const buf = await fsp.readFile(filePath);
+  const base64 = buf.toString('base64');
+  const meta = { path: filePath, type: 'image', mimeType, bytes: buf.length };
+  return {
+    __mcpContent: [
+      { type: 'image', data: base64, mimeType },
+      { type: 'text', text: JSON.stringify(meta, null, 2) }
+    ],
+    structuredContent: meta
+  };
+}
 
 function resolveLogDir(WORKSPACE) {
-  // Keep logs inside WORKSPACE so fs_read_text / fs_grep can always inspect logFile
-  // without hitting "path is outside the workspace".
   const home = path.resolve(os.homedir());
   const ws = path.resolve(WORKSPACE);
   if (ws === home) return path.join(home, '.cache', 'chatcmd-logs');
@@ -101,6 +236,112 @@ function buildCompactChangeSummary(before, after, maxLines = 60) {
   return lines.join('\n');
 }
 
+function extractFileOutline(filePath, content, includePrivate = true) {
+  const ext = path.extname(filePath).toLowerCase();
+  const lines = content.split('\n');
+  const symbols = [];
+
+  if (ext === '.md' || ext === '.markdown') {
+    let inFence = false;
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      if (/^\s*(```|~~~)/.test(line)) {
+        inFence = !inFence;
+        continue;
+      }
+      if (inFence) continue;
+      const m = line.match(/^(#{1,4})\s+(.+?)\s*$/);
+      if (m) symbols.push(`L${i + 1}: ${m[1]} ${m[2].slice(0, 120)}`);
+    }
+    return symbols;
+  }
+
+  if (ext === '.py') {
+    for (let i = 0; i < lines.length; i++) {
+      const m = lines[i].match(/^(\s*)(async\s+def|def|class)\s+([A-Za-z_][A-Za-z0-9_]*)([^:]*):/);
+      if (!m) continue;
+      const [, indent, kind, name, sig] = m;
+      if (!includePrivate && name.startsWith('_') && !(name.startsWith('__') && name.endsWith('__'))) continue;
+      symbols.push(`L${i + 1}: ${indent}${kind} ${name}${sig.trim().slice(0, 80)}`);
+    }
+    return symbols;
+  }
+
+  if (['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx'].includes(ext)) {
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      let m = line.match(/^\s*(export\s+(?:default\s+)?)?(async\s+)?function\s+([A-Za-z_$][\w$]*)\s*(\([^)]*\))/);
+      if (m) {
+        if (!includePrivate && !m[1]) continue;
+        symbols.push(`L${i + 1}: ${(m[1] || '')}${(m[2] || '')}function ${m[3]}${m[4].slice(0, 80)}`);
+        continue;
+      }
+      m = line.match(/^\s*(export\s+(?:default\s+)?)?(?:abstract\s+)?(class|interface|type|enum)\s+([A-Za-z_$][\w$]*)/);
+      if (m) {
+        if (!includePrivate && !m[1]) continue;
+        symbols.push(`L${i + 1}: ${(m[1] || '')}${m[2]} ${m[3]}`);
+        continue;
+      }
+      m = line.match(/^\s*(export\s+)?(const|let)\s+([A-Za-z_$][\w$]*)\s*=\s*(async\s*)?(\([^)]*\)|[A-Za-z_$][\w$]*)\s*=>/);
+      if (m) {
+        if (!includePrivate && !m[1]) continue;
+        symbols.push(`L${i + 1}: ${(m[1] || '')}${m[2]} ${m[3]} = ${(m[4] || '')}${m[5].slice(0, 60)} =>`);
+      }
+    }
+    return symbols;
+  }
+
+  if (ext === '.go') {
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      let m = line.match(/^func\s+(\([^)]+\)\s*)?([A-Za-z_]\w*)\s*(\([^)]*\))/);
+      if (m) {
+        const isExported = /^[A-Z]/.test(m[2]);
+        if (!includePrivate && !isExported) continue;
+        symbols.push(`L${i + 1}: func ${m[1] || ''}${m[2]}${m[3].slice(0, 80)}`);
+        continue;
+      }
+      m = line.match(/^type\s+([A-Za-z_]\w*)\s+(struct|interface)\b/);
+      if (m) {
+        const isExported = /^[A-Z]/.test(m[1]);
+        if (!includePrivate && !isExported) continue;
+        symbols.push(`L${i + 1}: type ${m[1]} ${m[2]}`);
+      }
+    }
+    return symbols;
+  }
+
+  if (ext === '.rs') {
+    for (let i = 0; i < lines.length; i++) {
+      const m = lines[i].match(/^\s*(pub(?:\([^)]*\))?\s+)?(async\s+)?(fn|struct|enum|trait|impl)\s+([A-Za-z_][\w:<>,\s]*)/);
+      if (!m) continue;
+      if (!includePrivate && !m[1] && m[3] !== 'impl') continue;
+      symbols.push(`L${i + 1}: ${(m[1] || '')}${(m[2] || '')}${m[3]} ${m[4].trim().slice(0, 80)}`);
+    }
+    return symbols;
+  }
+
+  if (['.sh', '.bash', '.zsh'].includes(ext)) {
+    for (let i = 0; i < lines.length; i++) {
+      const m = lines[i].match(/^\s*(?:function\s+)?([A-Za-z_][\w-]*)\s*\(\s*\)\s*\{?/);
+      if (m) symbols.push(`L${i + 1}: function ${m[1]}()`);
+    }
+    return symbols;
+  }
+
+  if (['.java', '.kt', '.cs', '.swift', '.php', '.rb', '.c', '.cc', '.cpp', '.h', '.hpp'].includes(ext)) {
+    for (let i = 0; i < lines.length; i++) {
+      const m = lines[i].match(/^\s*(?:public|private|protected|internal|export|static|async|def|func|fn|class|struct|interface|enum)\b.{0,110}/);
+      if (m && (lines[i].includes('(') || /\b(class|struct|interface|enum)\b/.test(lines[i]))) {
+        symbols.push(`L${i + 1}: ${m[0].trim()}`);
+      }
+    }
+    return symbols;
+  }
+
+  return symbols;
+}
+
 export const DEVTOOLS_TOOL_DEFS = [
   {
     name: 'fs_edit_patch',
@@ -134,7 +375,7 @@ export const DEVTOOLS_TOOL_DEFS = [
   {
     name: 'fs_grep',
     description:
-      'Fast codebase search using ripgrep (rg) inside the workspace. Automatically skips .git, node_modules, __pycache__, dist, and build.',
+      'Fast codebase search using ripgrep (rg) inside the workspace. Automatically skips .git, node_modules, __pycache__, dist, build, and sensitive credential files.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -174,6 +415,22 @@ export const DEVTOOLS_TOOL_DEFS = [
         }
       },
       required: ['files'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'code_outline',
+    description:
+      'Return a deterministic structural outline (functions, classes, types, Markdown headings with line numbers) for a file or directory without reading whole files.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'File or directory inside workspace.' },
+        maxDepth: { type: 'integer', minimum: 1, maximum: 10, description: 'Directory walk max depth (default 4).' },
+        maxFiles: { type: 'integer', minimum: 1, maximum: 300, description: 'Max files to outline (default 80).' },
+        includePrivate: { type: 'boolean', description: 'Include unexported/private symbols (default true for single file, false for directory).' }
+      },
+      required: ['path'],
       additionalProperties: false
     }
   },
@@ -275,6 +532,35 @@ export const DEVTOOLS_TOOL_DEFS = [
       required: ['patches'],
       additionalProperties: false
     }
+  },
+  {
+    name: 'session_memory',
+    description:
+      'Server-side in-memory scratchpad (get/set/delete/list/clear) scoped to this conversation (up to 64 keys, 256 KB/entry, 2 MB total, 2h TTL). Shared with mem.* inside code_execute so large intermediate results stay off chat context.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['get', 'set', 'delete', 'list', 'clear'] },
+        key: { type: 'string', description: 'Key name (required for get, set, delete).' },
+        value: { description: 'Any JSON-serializable value (required for set).' }
+      },
+      required: ['action'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'code_execute',
+    description:
+      'Code Mode: run an async JavaScript snippet in an isolated Node VM calling await tools.<toolName>(args), await gather([fn1, fn2], maxConcurrency), and mem.get/set/has/delete/keys/clear in a single MCP round-trip (max 64 tool calls, respects active MCP profile). Return a value to inspect it.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        code: { type: 'string', description: 'Async JavaScript body (can use top-level await and return).' },
+        timeoutMs: { type: 'integer', minimum: 1000, maximum: 90000, description: 'Execution timeout in ms (default 30000, max 90000).' }
+      },
+      required: ['code'],
+      additionalProperties: false
+    }
   }
 ];
 
@@ -282,17 +568,22 @@ export const DEVTOOLS_TOOL_ANNOTATIONS = {
   fs_edit_patch: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
   fs_grep: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
   fs_read_batch: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+  code_outline: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
   proc_start: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
   proc_tail: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
   proc_stop: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
   proc_list: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
-  edit_and_check: { readOnlyHint: false, destructiveHint: true, openWorldHint: true }
+  edit_and_check: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+  session_memory: { readOnlyHint: false, destructiveHint: false, openWorldHint: false },
+  code_execute: { readOnlyHint: false, destructiveHint: true, openWorldHint: true }
 };
 
-export function createDevTools({ workspacePath, WORKSPACE }) {
+export function createDevTools({ workspacePath, WORKSPACE, homeDir = os.homedir(), bridgeServerDir = null }) {
   const jobs = new Map();
+  const memScopes = new Map(); // scopeKey -> { lastUsedAt, bytes, entries: Map<key, { value, bytes, updatedAt }> }
   const rgBin = resolveRgBinary();
   const logDir = resolveLogDir(WORKSPACE);
+  let activeCodeExecutions = 0;
 
   function pruneJobs() {
     if (jobs.size <= MAX_PROCS) return;
@@ -303,6 +594,99 @@ export function createDevTools({ workspacePath, WORKSPACE }) {
       if (jobs.size <= MAX_PROCS) break;
       jobs.delete(j.jobId);
     }
+  }
+
+  function pruneMemScopes() {
+    const now = Date.now();
+    for (const [k, scope] of memScopes.entries()) {
+      if (now - scope.lastUsedAt > MEM_TTL_MS) memScopes.delete(k);
+    }
+    if (memScopes.size > MEM_MAX_SCOPES) {
+      const oldest = [...memScopes.entries()].sort((a, b) => a[1].lastUsedAt - b[1].lastUsedAt);
+      for (const [k] of oldest.slice(0, memScopes.size - MEM_MAX_SCOPES)) {
+        memScopes.delete(k);
+      }
+    }
+  }
+
+  function getMemScope(scopeKey) {
+    pruneMemScopes();
+    const id = String(scopeKey || 'global');
+    let scope = memScopes.get(id);
+    if (!scope) {
+      scope = { lastUsedAt: Date.now(), bytes: 0, entries: new Map() };
+      memScopes.set(id, scope);
+    }
+    scope.lastUsedAt = Date.now();
+    return scope;
+  }
+
+  function createMemoryApi(scopeKey) {
+    return {
+      get(key, defaultValue = null) {
+        const k = String(key || '');
+        const scope = getMemScope(scopeKey);
+        const entry = scope.entries.get(k);
+        return entry ? structuredClone(entry.value) : defaultValue;
+      },
+      set(key, value) {
+        const k = String(key || '').trim();
+        if (!k || k.length > 128) throw new Error('session_memory key must be 1..128 chars');
+        const serialized = JSON.stringify(value ?? null);
+        if (serialized === undefined) throw new Error('session_memory value must be JSON-serializable');
+        const entryBytes = Buffer.byteLength(serialized, 'utf8');
+        if (entryBytes > MEM_MAX_ENTRY_BYTES) {
+          throw new Error(`session_memory entry exceeds 256 KB limit (${entryBytes} bytes)`);
+        }
+        const scope = getMemScope(scopeKey);
+        const prev = scope.entries.get(k);
+        const prevBytes = prev ? prev.bytes : 0;
+        if (!prev && scope.entries.size >= MEM_MAX_KEYS_PER_SCOPE) {
+          throw new Error(`session_memory scope reached max ${MEM_MAX_KEYS_PER_SCOPE} keys`);
+        }
+        if (scope.bytes - prevBytes + entryBytes > MEM_MAX_SCOPE_BYTES) {
+          throw new Error(`session_memory scope exceeds 2 MB limit`);
+        }
+        const parsed = JSON.parse(serialized);
+        scope.entries.set(k, { value: parsed, bytes: entryBytes, updatedAt: Date.now() });
+        scope.bytes = scope.bytes - prevBytes + entryBytes;
+        return { key: k, bytes: entryBytes, totalKeys: scope.entries.size, totalBytes: scope.bytes };
+      },
+      has(key) {
+        return getMemScope(scopeKey).entries.has(String(key || ''));
+      },
+      delete(key) {
+        const k = String(key || '');
+        const scope = getMemScope(scopeKey);
+        const prev = scope.entries.get(k);
+        if (!prev) return false;
+        scope.entries.delete(k);
+        scope.bytes = Math.max(0, scope.bytes - prev.bytes);
+        return true;
+      },
+      keys() {
+        return [...getMemScope(scopeKey).entries.keys()];
+      },
+      list() {
+        const scope = getMemScope(scopeKey);
+        return {
+          count: scope.entries.size,
+          totalBytes: scope.bytes,
+          keys: [...scope.entries.entries()].map(([k, e]) => ({
+            key: k,
+            bytes: e.bytes,
+            updatedAt: new Date(e.updatedAt).toISOString()
+          }))
+        };
+      },
+      clear() {
+        const scope = getMemScope(scopeKey);
+        const cleared = scope.entries.size;
+        scope.entries.clear();
+        scope.bytes = 0;
+        return { cleared };
+      }
+    };
   }
 
   async function runShellSmart(args) {
@@ -451,8 +835,7 @@ export function createDevTools({ workspacePath, WORKSPACE }) {
     if (!patches.length) throw new Error('edit_and_check requires at least one patch');
     const rollbackOnFail = Boolean(args.rollbackOnFail);
 
-    // Phase 1: validate every file's edits in memory before touching disk
-    const staged = new Map(); // absPath -> { original, current, reports[] }
+    const staged = new Map();
     for (let pIdx = 0; pIdx < patches.length; pIdx++) {
       const p = patches[pIdx] || {};
       const file = workspacePath(p.path);
@@ -479,7 +862,6 @@ export function createDevTools({ workspacePath, WORKSPACE }) {
       }
     }
 
-    // Phase 2: write all changed files
     const modifiedFiles = [];
     for (const [file, entry] of staged.entries()) {
       if (entry.current !== entry.original) {
@@ -488,7 +870,6 @@ export function createDevTools({ workspacePath, WORKSPACE }) {
       }
     }
 
-    // Phase 3: run optional verification command
     let check = null;
     let rolledBack = false;
     if (args.checkCommand && String(args.checkCommand).trim()) {
@@ -536,9 +917,14 @@ export function createDevTools({ workspacePath, WORKSPACE }) {
       '--glob=!__pycache__/**',
       '--glob=!.venv/**',
       '--glob=!dist/**',
-      '--glob=!build/**'
+      '--glob=!build/**',
+      '--glob=!.env',
+      '--glob=!.token',
+      '--glob=!.ssh/**',
+      '--glob=!.gnupg/**',
+      '--glob=!.aws/**'
     ];
-    if (path.resolve(target) === path.resolve(os.homedir())) {
+    if (path.resolve(target) === path.resolve(homeDir)) {
       rgArgs.push('--glob=!.cache/**');
     }
     if (args.fixedStrings) rgArgs.push('-F');
@@ -551,7 +937,6 @@ export function createDevTools({ workspacePath, WORKSPACE }) {
       execFile(rgBin, rgArgs, { cwd: WORKSPACE, timeout: 30000, maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
         const rawOut = String(stdout || '');
         const rawErr = String(stderr || '').trim();
-        // rg exit code 1 = no matches; exit code 2 = partial errors (e.g. unreadable file/broken symlink)
         if (error && error.code !== 1 && !(error.code === 2 && rawOut.length > 0)) {
           return reject(new Error(`fs_grep failed: ${rawErr || error.message}`));
         }
@@ -600,6 +985,85 @@ export function createDevTools({ workspacePath, WORKSPACE }) {
       })
     );
     return { count: results.length, results };
+  }
+
+  async function handleCodeOutline(args) {
+    const target = workspacePath(args.path);
+    const st = await fsp.stat(target);
+    const maxDepth = Math.min(Math.max(Number(args.maxDepth) || 4, 1), 10);
+    const maxFiles = Math.min(Math.max(Number(args.maxFiles) || 80, 1), 300);
+
+    if (st.isFile()) {
+      const includePrivate = typeof args.includePrivate === 'boolean' ? args.includePrivate : true;
+      if (st.size > 2 * 1024 * 1024) throw new Error('code_outline: file exceeds 2 MB limit');
+      const content = await fsp.readFile(target, 'utf8');
+      const symbols = extractFileOutline(target, content, includePrivate);
+      return {
+        path: target,
+        type: 'file',
+        totalLines: content.split('\n').length,
+        symbolCount: symbols.length,
+        symbols
+      };
+    }
+
+    const includePrivate = typeof args.includePrivate === 'boolean' ? args.includePrivate : false;
+    const filesOut = [];
+    let totalBytes = 0;
+    let truncated = false;
+    let omittedFiles = 0;
+
+    async function walk(dir, depth) {
+      if (depth > maxDepth) return;
+      let entries;
+      try {
+        entries = await fsp.readdir(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      entries.sort((a, b) => a.name.localeCompare(b.name));
+      for (const entry of entries) {
+        if (entry.isDirectory() && SKIP_DIRS.has(entry.name)) continue;
+        const full = path.join(dir, entry.name);
+        if (isSensitivePath(full, { homeDir, bridgeServerDir })) continue;
+        if (entry.isDirectory()) {
+          await walk(full, depth + 1);
+        } else if (entry.isFile()) {
+          if (filesOut.length >= maxFiles || totalBytes >= MAX_OUTLINE_BYTES) {
+            truncated = true;
+            omittedFiles += 1;
+            continue;
+          }
+          try {
+            const fst = await fsp.stat(full);
+            if (fst.size > 2 * 1024 * 1024) continue;
+            const content = await fsp.readFile(full, 'utf8');
+            const symbols = extractFileOutline(full, content, includePrivate);
+            if (!symbols.length) continue;
+            const rel = path.relative(target, full) || entry.name;
+            const item = { file: rel, totalLines: content.split('\n').length, symbols };
+            const size = Buffer.byteLength(JSON.stringify(item), 'utf8');
+            if (totalBytes + size > MAX_OUTLINE_BYTES) {
+              truncated = true;
+              omittedFiles += 1;
+              continue;
+            }
+            filesOut.push(item);
+            totalBytes += size;
+          } catch {}
+        }
+      }
+    }
+
+    await walk(target, 0);
+    return {
+      path: target,
+      type: 'directory',
+      filesOutlined: filesOut.length,
+      truncated,
+      omittedFiles,
+      files: filesOut
+    };
   }
 
   async function handleProcStart(args) {
@@ -661,7 +1125,6 @@ export function createDevTools({ workspacePath, WORKSPACE }) {
       } catch {}
     });
 
-    // Brief settle window to catch immediate startup failures
     await new Promise(r => setTimeout(r, 150));
 
     let initialOutput = '';
@@ -758,6 +1221,177 @@ export function createDevTools({ workspacePath, WORKSPACE }) {
     return { count: list.length, jobs: list };
   }
 
+  async function handleSessionMemory(args, ctx = {}) {
+    const api = createMemoryApi(ctx.scopeKey);
+    const action = String(args.action || '');
+    switch (action) {
+      case 'get': {
+        const key = String(args.key || '');
+        if (!key) throw new Error('session_memory get requires key');
+        const exists = api.has(key);
+        return { action: 'get', key, exists, value: exists ? api.get(key) : null };
+      }
+      case 'set': {
+        if (!args.key) throw new Error('session_memory set requires key');
+        return { action: 'set', ...api.set(args.key, args.value) };
+      }
+      case 'delete': {
+        const key = String(args.key || '');
+        if (!key) throw new Error('session_memory delete requires key');
+        return { action: 'delete', key, deleted: api.delete(key) };
+      }
+      case 'list':
+        return { action: 'list', ...api.list() };
+      case 'clear':
+        return { action: 'clear', ...api.clear() };
+      default:
+        throw new Error(`unknown session_memory action: ${action}`);
+    }
+  }
+
+  async function handleCodeExecute(args, ctx = {}) {
+    const code = String(args.code || '').trim();
+    if (!code) throw new Error('code_execute requires non-empty code');
+    if (typeof ctx.dispatchTool !== 'function') {
+      throw new Error('code_execute dispatcher not configured');
+    }
+    if (activeCodeExecutions >= CODE_MAX_CONCURRENT) {
+      throw new Error(`code_execute: max ${CODE_MAX_CONCURRENT} concurrent executions reached`);
+    }
+
+    const timeoutMs = Math.min(Math.max(Number(args.timeoutMs) || CODE_DEFAULT_TIMEOUT_MS, 1000), CODE_MAX_TIMEOUT_MS);
+    const allowedTools = Array.isArray(ctx.allowedToolNames) ? ctx.allowedToolNames : [];
+    const blockedInCodeMode = new Set(['code_execute', 'agent_continuous_wait', 'activity_connect', 'verify_connect']);
+
+    const logs = [];
+    let logChars = 0;
+    let logsTruncated = false;
+    let toolCalls = 0;
+    const startedAt = Date.now();
+    let timedOut = false;
+
+    const pushLog = (level, parts) => {
+      const line = parts
+        .map(p => (typeof p === 'string' ? p : (() => { try { return JSON.stringify(p); } catch { return String(p); } })()))
+        .join(' ');
+      const entry = level === 'log' ? line : `[${level}] ${line}`;
+      if (logChars + entry.length > CODE_MAX_LOG_CHARS) {
+        logsTruncated = true;
+        return;
+      }
+      logs.push(entry);
+      logChars += entry.length + 1;
+    };
+
+    const toolsProxy = Object.create(null);
+    for (const toolName of allowedTools) {
+      if (blockedInCodeMode.has(toolName)) continue;
+      toolsProxy[toolName] = async (toolArgs = {}) => {
+        if (timedOut) throw new Error('code_execute timed out');
+        if (toolCalls >= CODE_MAX_TOOL_CALLS) {
+          throw new Error(`code_execute exceeded max ${CODE_MAX_TOOL_CALLS} tool calls`);
+        }
+        toolCalls += 1;
+        return await ctx.dispatchTool(toolName, toolArgs && typeof toolArgs === 'object' ? toolArgs : {});
+      };
+    }
+
+    const mem = createMemoryApi(ctx.scopeKey);
+    const sleep = ms => new Promise(r => setTimeout(r, Math.min(Math.max(Number(ms) || 0, 0), 10000)));
+    const gather = async (tasks, maxConcurrency = 8) => {
+      const list = Array.isArray(tasks) ? tasks : [];
+      const limit = Math.min(Math.max(Number(maxConcurrency) || 8, 1), 8);
+      const results = new Array(list.length);
+      let next = 0;
+      const workers = Array.from({ length: Math.min(limit, list.length) }, async () => {
+        while (next < list.length) {
+          const i = next++;
+          const item = list[i];
+          results[i] = typeof item === 'function' ? await item() : await item;
+        }
+      });
+      await Promise.all(workers);
+      return results;
+    };
+
+    const sandbox = vm.createContext({
+      tools: Object.freeze(toolsProxy),
+      mem: Object.freeze(mem),
+      gather,
+      sleep,
+      console: Object.freeze({
+        log: (...a) => pushLog('log', a),
+        info: (...a) => pushLog('info', a),
+        warn: (...a) => pushLog('warn', a),
+        error: (...a) => pushLog('error', a)
+      }),
+      JSON,
+      Math,
+      Date,
+      RegExp,
+      Array,
+      Object,
+      Map,
+      Set,
+      Promise,
+      Number,
+      String,
+      Boolean,
+      Error
+    }, { codeGeneration: { strings: false, wasm: false } });
+
+    activeCodeExecutions += 1;
+    try {
+      const wrapped = `(async () => {\n${code}\n})()`;
+      const script = new vm.Script(wrapped, { filename: 'code_execute.mjs' });
+      const runPromise = script.runInContext(sandbox, { timeout: Math.min(timeoutMs, 15000) });
+
+      let timer;
+      const timeoutPromise = new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          reject(new Error(`code_execute timed out after ${timeoutMs}ms`));
+        }, timeoutMs);
+      });
+
+      let result;
+      try {
+        result = await Promise.race([runPromise, timeoutPromise]);
+      } finally {
+        clearTimeout(timer);
+      }
+
+      let serialized = result === undefined ? 'null' : JSON.stringify(result);
+      let resultTruncated = false;
+      let finalResult = result === undefined ? null : result;
+      if (serialized && serialized.length > CODE_MAX_RESULT_CHARS) {
+        resultTruncated = true;
+        finalResult = serialized.slice(0, CODE_MAX_RESULT_CHARS) + '... [result truncated]';
+      }
+
+      return {
+        ok: true,
+        durationMs: Date.now() - startedAt,
+        toolCalls,
+        result: finalResult,
+        resultTruncated,
+        logs: logs.join('\n'),
+        logsTruncated
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        durationMs: Date.now() - startedAt,
+        toolCalls,
+        error: String(err?.message || err).slice(0, 4000),
+        logs: logs.join('\n'),
+        logsTruncated
+      };
+    } finally {
+      activeCodeExecutions -= 1;
+    }
+  }
+
   function stopAll() {
     for (const job of jobs.values()) {
       if (job.status === 'running' && job.pid) {
@@ -773,16 +1407,19 @@ export function createDevTools({ workspacePath, WORKSPACE }) {
     fs_edit_patch: handleFsEditPatch,
     fs_grep: handleFsGrep,
     fs_read_batch: handleFsReadBatch,
+    code_outline: handleCodeOutline,
     proc_start: handleProcStart,
     proc_tail: handleProcTail,
     proc_stop: handleProcStop,
     proc_list: async () => handleProcList(),
-    edit_and_check: handleEditAndCheck
+    edit_and_check: handleEditAndCheck,
+    session_memory: handleSessionMemory,
+    code_execute: handleCodeExecute
   };
 
   return {
     has: name => Object.prototype.hasOwnProperty.call(handlers, name),
-    call: (name, args) => handlers[name](args),
+    call: (name, args, ctx) => handlers[name](args, ctx),
     runShellSmart,
     stopAll
   };

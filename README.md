@@ -10,7 +10,8 @@ A zero-dependency Node.js (>= 20) **MCP (Model Context Protocol) bridge** that c
 
 ## Core Tools
 
-- **Filesystem & Code**: `fs_list`, `fs_stat`, `fs_read_text`, `fs_read_batch`, `fs_write_text`, `fs_edit_patch` (exact-match diff with CRLF preservation), `fs_grep` (`ripgrep`), `edit_and_check` (atomic multi-file patch + verification command + `rollbackOnFail`).
+- **Filesystem & Code**: `fs_list`, `fs_stat`, `fs_read_text` (UTF-8 text + inline PNG/JPEG/GIF/WebP images up to 5 MB), `fs_read_batch`, `fs_write_text`, `fs_edit_patch` (exact-match diff with CRLF preservation), `fs_grep` (`ripgrep`), `code_outline` (multi-language symbol/heading outline), `edit_and_check` (atomic multi-file patch + verification command + `rollbackOnFail`).
+- **Code Mode & Scratchpad**: `code_execute` (isolated Node VM running async JS with `await tools.*`, `await gather(...)`, and `mem.*` in 1 round-trip, strictly honoring the active MCP profile), `session_memory` (server-side 2 MB RAM scratchpad scoped per session).
 - **Shell & Processes**: `shell_run` (smart head+tail output truncation with full logs saved to `~/.cache/chatcmd-logs/`), `proc_start`, `proc_tail`, `proc_stop`, `proc_list`, read-only `git_run`.
 - **Desktop & Ops**: `cua_*` (X11 screenshot/inspect/act), `telegram_send`, Linux keep-awake (`systemd-inhibit` + Cinnamon session inhibitor), and `research_*` / `studio_*`.
 
@@ -20,10 +21,10 @@ Append a profile to your connector URL (works directly or through `cf-router`):
 
 | Profile | Path | Tools | Best For |
 | --- | --- | --- | --- |
-| `full` *(default)* | `/mcp/<TOKEN>` | 30 | All tools (dev, CUA, Telegram, research/studio) |
-| `dev` | `/mcp/<TOKEN>/dev` | 18 | Lean coding & debugging (lowest schema overhead) |
-| `pc` | `/mcp/<TOKEN>/pc` | 23 | Dev tools + Desktop CUA + Telegram |
-| `research` | `/mcp/<TOKEN>/research` | 17 | Web/research packs + filesystem reads + Telegram |
+| `full` *(default)* | `/mcp/<TOKEN>` | 33 | All tools (dev, Code Mode, CUA, Telegram, research/studio) |
+| `dev` | `/mcp/<TOKEN>/dev` | 21 | Lean coding, Code Mode & debugging |
+| `pc` | `/mcp/<TOKEN>/pc` | 26 | Dev tools + Desktop CUA + Telegram |
+| `research` | `/mcp/<TOKEN>/research` | 19 | Web/research packs + filesystem/outline/memory + Telegram |
 
 Optional deterministic tab routing slots are supported via `/mcp/<TOKEN>[/p/<profile>]/s/<slot>`.
 
@@ -45,4 +46,6 @@ curl -sS http://127.0.0.1:9998/api/activity/v1/status
 
 ## Security
 
-Secrets and runtime files (`.env`, `.token`, `state.json`, `*.log`, `.wrangler/`, `inbox/`, `research/`) are excluded via `.gitignore`. Never commit `.token` or `.env`.
+- File tools enforce realpath symlink containment inside `WORKSPACE` and deny access to sensitive credential roots (`~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.kube`, `~/.docker`, `~/.config/gh`, `~/.config/gcloud`, `.netrc`, `.git-credentials`, and bridge `.env` / `.token`).
+- `code_execute` runs in an isolated `node:vm` context with no `process`/`require`/`fs` access, capped at 64 tool calls and strictly enforcing the active MCP profile.
+- Secrets and runtime files (`.env`, `.token`, `state.json`, `*.log`, `.wrangler/`, `inbox/`, `research/`) are excluded via `.gitignore`. Never commit `.token` or `.env`.

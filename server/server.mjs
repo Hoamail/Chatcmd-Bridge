@@ -24,12 +24,13 @@ try { net.setDefaultAutoSelectFamily?.(false); } catch {}
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { exec, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createCuaClient, CuaError } from './cua.mjs';
 import { createResearchTools, RESEARCH_TOOL_DEFS, RESEARCH_TOOL_ANNOTATIONS } from './research.mjs';
-import { createDevTools, DEVTOOLS_TOOL_DEFS, DEVTOOLS_TOOL_ANNOTATIONS } from './devtools.mjs';
+import { createDevTools, DEVTOOLS_TOOL_DEFS, DEVTOOLS_TOOL_ANNOTATIONS, resolveSafeWorkspacePath, readImageIfSupported } from './devtools.mjs';
 import { createTelegramBridge } from './telegram.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -78,7 +79,7 @@ const KEEP_AWAKE = process.env.KEEP_AWAKE !== '0';
 const KEEP_AWAKE_WHAT = String(process.env.KEEP_AWAKE_WHAT || 'sleep:idle:handle-lid-switch').trim();
 const cua = CUA_ENABLED ? createCuaClient({ log: entry => logLine(entry) }) : null;
 const research = createResearchTools({ here: HERE, workspace: WORKSPACE, log: entry => logLine(entry) });
-const devtools = createDevTools({ workspacePath, WORKSPACE });
+const devtools = createDevTools({ workspacePath, WORKSPACE, homeDir: os.homedir(), bridgeServerDir: HERE });
 
 function loadOrCreateToken() {
   try {
@@ -701,6 +702,11 @@ function argSummary(name, args) {
     if (Array.isArray(args?.patches)) out.patchesCount = args.patches.length;
     if (typeof args?.checkCommand === 'string') out.checkCommandChars = args.checkCommand.length;
   }
+  if (name === 'session_memory') {
+    if (args?.action) out.action = String(args.action);
+    if (args?.key) out.key = String(args.key).slice(0, 80);
+  }
+  if (name === 'code_execute' && typeof args?.code === 'string') out.codeChars = args.code.length;
   if (name === 'research_fetch_sources' && Array.isArray(args?.sources)) out.sourcesCount = args.sources.length;
   if (name === 'studio_save_script_review' && typeof args?.markdown_text === 'string') out.markdownChars = args.markdown_text.length;
   if (name === 'studio_save_html_template' && typeof args?.html_content === 'string') out.htmlChars = args.html_content.length;
@@ -772,12 +778,7 @@ function safeEqual(a, b) {
 }
 
 function workspacePath(relative) {
-  if (typeof relative !== 'string' || relative.includes('\0')) throw new Error('invalid path');
-  const abs = path.resolve(WORKSPACE, relative || '.');
-  if (abs !== WORKSPACE && !abs.startsWith(WORKSPACE + path.sep)) {
-    throw new Error('path is outside the workspace');
-  }
-  return abs;
+  return resolveSafeWorkspacePath(relative, { WORKSPACE, homeDir: os.homedir(), bridgeServerDir: HERE });
 }
 
 // ---------------------------------------------------------------- MCP tools
@@ -908,7 +909,7 @@ const TOOLS = [
   },
   {
     name: 'fs_read_text',
-    description: 'Read a UTF-8 text file inside the workspace. Optional line offset/limit.',
+    description: 'Read a UTF-8 text file (optional line offset/limit) or an inline image (PNG/JPEG/GIF/WebP up to 5 MB) inside the workspace.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -1034,13 +1035,16 @@ const DEV_PROFILE_TOOLS = [
   'fs_edit_patch',
   'fs_grep',
   'fs_stat',
+  'code_outline',
   'edit_and_check',
   'shell_run',
   'proc_start',
   'proc_tail',
   'proc_stop',
   'proc_list',
-  'git_run'
+  'git_run',
+  'session_memory',
+  'code_execute'
 ];
 const PC_PROFILE_TOOLS = [
   ...DEV_PROFILE_TOOLS,
@@ -1057,6 +1061,8 @@ const RESEARCH_PROFILE_TOOLS = [
   'fs_read_batch',
   'fs_write_text',
   'fs_grep',
+  'code_outline',
+  'session_memory',
   'telegram_send',
   ...RESEARCH_TOOL_DEFS.map(t => t.name)
 ];
@@ -1085,7 +1091,7 @@ function instructionsForProfile(profile) {
   return (
     profileNote +
     `You have direct local tools (${toolNames}). ` +
-    'Dev tool best practices: prefer edit_and_check (atomic multi-file patch + verify with optional rollbackOnFail) or fs_edit_patch over fs_write_text for editing existing files; use fs_grep for fast ripgrep search and fs_read_batch to read multiple files in one call; shell_run smart-truncates large outputs (head+tail) and saves full logs inside workspace (.cache/chatcmd-logs) readable via fs_read_text; use proc_start/proc_tail/proc_stop/proc_list for long-running background jobs (>15s), except RAM-heavy jobs (>512MB like Blender/ML) which should run via systemd-run --user --scope to avoid the bridge cgroup MemoryMax=1G limit. ' +
+    'Dev tool best practices: use code_outline to map symbols before reading full files; use code_execute (Code Mode) to chain/parallelize multiple tool calls with mem.* scratchpad in 1 round-trip; use session_memory to keep large intermediate data off chat context; prefer edit_and_check (atomic multi-file patch + verify + rollbackOnFail) or fs_edit_patch over fs_write_text; fs_read_text also renders PNG/JPEG/GIF/WebP images inline up to 5MB; shell_run smart-truncates large outputs (head+tail) to .cache/chatcmd-logs; use proc_start/tail/stop/list for background jobs (>15s), except RAM-heavy jobs (>512MB) which should run via systemd-run --user --scope. ' +
     'Never claim you lack file/shell access. Call activity_connect first; if status=waiting_for_browser, show "Mã ghép nối: <code>" and retry. ' +
     'After status=connected call verify_connect. Pass the returned routeKey on every subsequent tool call so multi-chat routing stays 100% deterministic. ' +
     'Mode rules: When continuousInteraction.enabled=true (Chat mode), call agent_progress every 5-8 tool calls, wrap up turns within ~90s, and call agent_continuous_wait when done. ' +
@@ -1361,6 +1367,8 @@ async function callTool(session, name, args) {
 
     case 'fs_read_text': {
       const file = workspacePath(args.path);
+      const img = await readImageIfSupported(file);
+      if (img) return img;
       const raw = await fsp.readFile(file, 'utf8');
       const lines = raw.split('\n');
       const offset = Math.max(Number(args.offset) || 1, 1);
@@ -1401,12 +1409,25 @@ async function callTool(session, name, args) {
     case 'fs_edit_patch':
     case 'fs_grep':
     case 'fs_read_batch':
+    case 'code_outline':
     case 'proc_start':
     case 'proc_tail':
     case 'proc_stop':
     case 'proc_list':
-    case 'edit_and_check': {
-      return await devtools.call(name, args);
+    case 'edit_and_check':
+    case 'session_memory':
+    case 'code_execute': {
+      const conv = conversationFor(session);
+      const scopeKey = conv?.id || session?.id || 'global';
+      const allowedToolNames = toolsForProfile(session?.profile).map(t => t.name);
+      return await devtools.call(name, args, {
+        scopeKey,
+        allowedToolNames,
+        dispatchTool: async (toolName, toolArgs) => {
+          const forwardArgs = args?.routeKey && !toolArgs?.routeKey ? { ...toolArgs, routeKey: args.routeKey } : toolArgs;
+          return await callTool(session, toolName, forwardArgs);
+        }
+      });
     }
 
     case 'git_run': {
@@ -1653,7 +1674,7 @@ async function handleMcp(req, res, token, slot = null, profile = 'full') {
         result: {
           protocolVersion: typeof requested === 'string' ? requested : PROTOCOL_FALLBACK,
           capabilities: { tools: { listChanged: false }, resources: {} },
-          serverInfo: { name: 'chatcmd-bridge', version: '0.4.1' },
+          serverInfo: { name: 'chatcmd-bridge', version: '0.5.0' },
           instructions: instructionsForProfile(session.profile)
         }
       });
