@@ -21,3 +21,10 @@ node_modules/
 # User data / inbox / research artifacts
 inbox/
 research/
+
+# Wrangler & local dev caches
+.wrangler/
+**/.wrangler/
+.dev.vars
+**/.dev.vars
+.chatcmd-logs/

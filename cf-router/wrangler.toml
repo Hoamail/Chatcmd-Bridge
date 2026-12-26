@@ -1,0 +1,8 @@
+name = "chatcmd-bridge-router"
+main = "src/index.js"
+compatibility_date = "2025-12-01"
+
+[vars]
+LINUX_ORIGIN = "https://laptop-linux.tail535032.ts.net"
+WINDOWS_ORIGIN = "https://laptop-38lf800m.tail535032.ts.net"
+PROBE_TIMEOUT_MS = "10000"

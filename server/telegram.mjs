@@ -174,10 +174,13 @@ export function createTelegramBridge({
   const TURNS_FILE = path.join(here, 'telegram-turns.json');
   const INBOX_DIR = path.resolve(process.env.TELEGRAM_INBOX_DIR || path.join(here, '..', 'inbox'));
 
+  const TURN_TTL_MS = 3 * 60 * 60 * 1000;
+  const OUTBOUND_FILE = path.join(here, 'telegram-outbound.json');
+
   function loadActiveTurns() {
     try {
       const raw = JSON.parse(fs.readFileSync(TURNS_FILE, 'utf8'));
-      const cutoff = Date.now() - 60 * 60 * 1000;
+      const cutoff = Date.now() - TURN_TTL_MS;
       for (const [cid, entry] of Object.entries(raw || {})) {
         if (entry && Number(entry.startedAt) >= cutoff) {
           activeTelegramTurns.set(cid, entry);
@@ -188,10 +191,14 @@ export function createTelegramBridge({
 
   function saveActiveTurns() {
     try {
-      const cutoff = Date.now() - 60 * 60 * 1000;
+      const cutoff = Date.now() - TURN_TTL_MS;
       const obj = {};
-      for (const [cid, entry] of activeTelegramTurns.entries()) {
-        if (entry && Number(entry.startedAt) >= cutoff) obj[cid] = entry;
+      for (const [cid, entry] of [...activeTelegramTurns.entries()]) {
+        if (entry && Number(entry.startedAt) >= cutoff) {
+          obj[cid] = entry;
+        } else {
+          activeTelegramTurns.delete(cid);
+        }
       }
       const tmp = TURNS_FILE + '.tmp';
       fs.writeFileSync(tmp, JSON.stringify(obj));
@@ -217,19 +224,21 @@ export function createTelegramBridge({
     return list.some(item => item.at >= cutoff && item.text === clean);
   }
 
-  async function tgApi(method, payload = null, { signal, timeoutMs = 35000 } = {}) {
+  async function tgApi(method, payload = null, { signal, timeoutMs = 35000, forceClose = false } = {}) {
     if (!config.token) throw new Error('TELEGRAM_BOT_TOKEN is not set');
     const url = `${config.apiBase}/bot${config.token}/${method}`;
-    const maxAttempts = method === 'getUpdates' ? 1 : 3;
+    const maxAttempts = method === 'getUpdates' ? 1 : 4;
     let lastErr = null;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       const combinedSignal = signal
         ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)])
         : AbortSignal.timeout(timeoutMs);
       try {
+        const headers = { 'content-type': 'application/json' };
+        if (forceClose || attempt > 1) headers.connection = 'close';
         const res = await fetch(url, {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers,
           body: payload ? JSON.stringify(payload) : '{}',
           signal: combinedSignal
         });
@@ -251,12 +260,119 @@ export function createTelegramBridge({
     throw lastErr;
   }
 
+  // Persistent outbound retry queue so transient fetch/timeout blips or restarts never drop Gemini -> Telegram replies
+  const outboundQueue = [];
+  let outboundTimer = null;
+  const OUTBOUND_MAX_QUEUE = 50;
+  const OUTBOUND_MAX_RETRIES = 12;
+  const OUTBOUND_TTL_MS = 6 * 60 * 60 * 1000;
+
+  function saveOutboundQueue() {
+    try {
+      const cutoff = Date.now() - OUTBOUND_TTL_MS;
+      const valid = outboundQueue.filter(it => it && Number(it.queuedAt || 0) >= cutoff);
+      const tmp = OUTBOUND_FILE + '.tmp';
+      fs.writeFileSync(tmp, JSON.stringify(valid));
+      fs.renameSync(tmp, OUTBOUND_FILE);
+    } catch {}
+  }
+
+  function loadOutboundQueue() {
+    try {
+      const raw = JSON.parse(fs.readFileSync(OUTBOUND_FILE, 'utf8'));
+      const cutoff = Date.now() - OUTBOUND_TTL_MS;
+      if (Array.isArray(raw)) {
+        for (const it of raw) {
+          if (it && typeof it.text === 'string' && Number(it.queuedAt || 0) >= cutoff) {
+            outboundQueue.push({
+              text: it.text,
+              opts: it.opts && typeof it.opts === 'object' ? it.opts : {},
+              attempts: Number(it.attempts || 0),
+              queuedAt: Number(it.queuedAt || Date.now())
+            });
+          }
+        }
+      }
+    } catch {}
+  }
+
+  loadOutboundQueue();
+
+  function scheduleOutboundFlush(delayMs = 3000) {
+    if (outboundTimer || outboundQueue.length === 0) return;
+    outboundTimer = setTimeout(async () => {
+      outboundTimer = null;
+      await flushOutboundQueue();
+    }, delayMs);
+    outboundTimer.unref?.();
+  }
+
+  async function flushOutboundQueue() {
+    while (outboundQueue.length > 0) {
+      const item = outboundQueue[0];
+      try {
+        await sendText(item.text, item.opts);
+        outboundQueue.shift();
+        saveOutboundQueue();
+        logLine({
+          event: 'telegram.outbound_delivered',
+          attempt: item.attempts + 1,
+          remaining: outboundQueue.length,
+          chars: item.text.length
+        });
+      } catch (err) {
+        item.attempts += 1;
+        const isApiErr = Boolean(err?.telegramError);
+        if (isApiErr || item.attempts >= OUTBOUND_MAX_RETRIES) {
+          outboundQueue.shift();
+          saveOutboundQueue();
+          logLine({
+            event: 'telegram.outbound_dropped',
+            attempts: item.attempts,
+            error: String(err?.message || err),
+            chars: item.text.length
+          });
+          continue;
+        }
+        saveOutboundQueue();
+        const backoffMs = Math.min(60000, 3000 * Math.pow(2, item.attempts - 1));
+        logLine({
+          event: 'telegram.outbound_retry_scheduled',
+          attempt: item.attempts,
+          nextRetryMs: backoffMs,
+          error: String(err?.message || err)
+        });
+        scheduleOutboundFlush(backoffMs);
+        return;
+      }
+    }
+  }
+
+  async function sendTextReliable(text, opts = {}) {
+    try {
+      return await sendText(text, opts);
+    } catch (err) {
+      if (err?.telegramError) throw err;
+      if (outboundQueue.length >= OUTBOUND_MAX_QUEUE) outboundQueue.shift();
+      outboundQueue.push({ text, opts, attempts: 1, queuedAt: Date.now() });
+      saveOutboundQueue();
+      logLine({
+        event: 'telegram.outbound_queued',
+        queueSize: outboundQueue.length,
+        error: String(err?.message || err),
+        chars: String(text || '').length
+      });
+      scheduleOutboundFlush(4000);
+      return { ok: false, queued: true, error: String(err?.message || err) };
+    }
+  }
+
   function primaryChatId() {
     for (const id of config.allowedChatIds) return id;
     return null;
   }
 
-  async function sendText(text, { chatId = null, html = true, rawHtml = false, disablePreview = true } = {}) {
+  async function sendText(text, { chatId = null, html = true, rawHtml = false, disablePreview = true, replyMarkup = null } = {}) {
     const targetChat = chatId || primaryChatId();
     if (!config.token || !targetChat) return { ok: false, skipped: true };
 
@@ -273,10 +389,12 @@ export function createTelegramBridge({
       const prefix = chunks.length > 1 ? `[${i + 1}/${chunks.length}]\n` : '';
       const chunkText = prefix + chunks[i];
       try {
+        const isLast = i === chunks.length - 1;
         await tgApi('sendMessage', {
           chat_id: targetChat,
           text: chunkText,
           ...(useHtml ? { parse_mode: 'HTML' } : {}),
+          ...(isLast && replyMarkup ? { reply_markup: replyMarkup } : {}),
           disable_web_page_preview: disablePreview
         });
       } catch (error) {
@@ -656,11 +774,13 @@ export function createTelegramBridge({
     if (!conv) return { ok: false, error: 'conversation not found' };
 
     const turn = activeTelegramTurns.get(conv.id);
-    const isTelegramTurn = Boolean(jobId || (turn && Date.now() - turn.startedAt < 60 * 60 * 1000));
+    const isTelegramTurn = Boolean(jobId || (turn && Date.now() - turn.startedAt < 3 * 60 * 60 * 1000));
     if (!isTelegramTurn && !config.forwardAllReplies) {
       return { ok: true, forwarded: false, reason: 'not-telegram-turn' };
     }
 
+    // Claim job + dedupe state synchronously BEFORE awaiting network I/O
+    // so concurrent POSTs from multiple WS/content-script observers never double-send.
     if (jobId) {
       const job = injectJobs.find(j => j.id === jobId);
       if (job) {
@@ -676,9 +796,9 @@ export function createTelegramBridge({
     }
 
     recordProgressSent(conv.id, clean);
-    journal(conv, 'telegram.reply_forwarded', { preview: clean.slice(0, 200) });
-    await sendText(clean);
-    return { ok: true, forwarded: true };
+    const delivery = await sendTextReliable(clean);
+    journal(conv, 'telegram.reply_forwarded', { preview: clean.slice(0, 200), queued: Boolean(delivery?.queued) });
+    return { ok: true, forwarded: true, queued: Boolean(delivery?.queued) };
   }
 
   async function routeIncomingPrompt(chatId, text) {
@@ -833,7 +953,44 @@ export function createTelegramBridge({
     }
 
     if (cmd === '/status') {
-      await sendText(formatStatusMessage(chatId), { chatId, rawHtml: true });
+      const replyMarkup = {
+        inline_keyboard: [
+          [
+            { text: '📑 Tabs', callback_data: 'cmd:tabs' },
+            { text: '🐶 DRL Watchdog', callback_data: 'cmd:drl' }
+          ],
+          [
+            { text: '🔄 Reload Ext', callback_data: 'cmd:extreload' },
+            { text: '🩺 Restart Bridge', callback_data: 'cmd:restart' }
+          ],
+          [
+            { text: '📊 Làm mới', callback_data: 'cmd:status' }
+          ]
+        ]
+      };
+      await sendText(formatStatusMessage(chatId), { chatId, rawHtml: true, replyMarkup });
+      return true;
+    }
+
+    if (cmd === '/drl') {
+      const r = await runLocalShell(
+        "echo ACTIVE=$(systemctl --user is-active drl-watchdog.service 2>/dev/null || echo unknown); " +
+        "echo DRIVERS=$(pgrep -fc 'playwright/driver/node' 2>/dev/null || echo 0); " +
+        "systemctl --user show drl-watchdog.service -p MemoryCurrent,MemorySwapCurrent,TasksCurrent,StatusText 2>/dev/null || true; " +
+        "free -h | awk '/^Mem:|^Swap:/{print $1,$3"/"$2}'",
+        6000
+      );
+      const out = String(r.stdout || r.stderr || '').trim() || '(không đọc được trạng thái)';
+      await sendText(`🐶 <b>DRL Watchdog</b>\n<pre>${escapeHtml(out)}</pre>`, {
+        chatId,
+        rawHtml: true,
+        replyMarkup: {
+          inline_keyboard: [[
+            { text: '🔄 Làm mới DRL', callback_data: 'cmd:drl' },
+            { text: '📊 Bridge Status', callback_data: 'cmd:status' }
+          ]]
+        }
+      });
       return true;
     }
 
@@ -859,9 +1016,23 @@ export function createTelegramBridge({
         if (c.queue.length) flags.push(`Q:${c.queue.length}`);
         return `<b>${idx + 1}.</b> [${prov}] ${titlePart}\n   ${flags.join(' · ')}`;
       });
+      const btnCount = Math.min(list.length, 8);
+      const rows = [];
+      for (let i = 0; i < btnCount; i += 4) {
+        const row = [];
+        for (let j = i; j < Math.min(i + 4, btnCount); j++) {
+          const isCur = target && list[j].id === target.id;
+          row.push({ text: `${isCur ? '✅ ' : '👉 '}#${j + 1}`, callback_data: `use:${j + 1}` });
+        }
+        rows.push(row);
+      }
+      rows.push([
+        { text: '🔄 Làm mới', callback_data: 'cmd:tabs' },
+        { text: '📊 Status', callback_data: 'cmd:status' }
+      ]);
       await sendText(
-        `📑 <b>Danh sách hội thoại (${list.length})</b>\n\n${lines.join('\n')}\n\nDùng <code>/use &lt;số&gt;</code> để chọn tab, <code>/rename [số] &lt;tên&gt;</code> để đổi tên.`,
-        { chatId, rawHtml: true }
+        `📑 <b>Danh sách hội thoại (${list.length})</b>\n\n${lines.join('\n')}\n\nBấm nút bên dưới để chuyển tab ngay, hoặc dùng <code>/use &lt;số&gt;</code>.`,
+        { chatId, rawHtml: true, replyMarkup: { inline_keyboard: rows } }
       );
       return true;
     }
@@ -1170,6 +1341,31 @@ export function createTelegramBridge({
   }
 
   async function processUpdate(update) {
+    if (update?.callback_query) {
+      const cq = update.callback_query;
+      const cqChatId = String(cq.message?.chat?.id || cq.from?.id || '');
+      const cqData = String(cq.data || '').trim();
+      try {
+        await tgApi('answerCallbackQuery', { callback_query_id: cq.id }, { timeoutMs: 8000 });
+      } catch {}
+      if (!cqChatId || !config.allowedChatIds.has(cqChatId) || !cqData) return;
+      if (cqData.startsWith('use:')) {
+        const idx = cqData.slice(4).trim();
+        await handleCommand(cqChatId, `/use ${idx}`);
+      } else if (cqData === 'cmd:tabs') {
+        await handleCommand(cqChatId, '/tabs');
+      } else if (cqData === 'cmd:status') {
+        await handleCommand(cqChatId, '/status');
+      } else if (cqData === 'cmd:drl') {
+        await handleCommand(cqChatId, '/drl');
+      } else if (cqData === 'cmd:extreload') {
+        await handleCommand(cqChatId, '/extreload');
+      } else if (cqData === 'cmd:restart') {
+        await handleCommand(cqChatId, '/restart');
+      }
+      return;
+    }
+
     const msg = update?.message || update?.edited_message;
     if (!msg || !msg.chat) return;
 
@@ -1243,6 +1439,7 @@ Hãy kiểm tra file vừa gửi.`;
             { command: 'stop', description: 'Dừng agent_continuous_wait đang treo' },
             { command: 'clear', description: 'Xoá hàng đợi tin nhắn panel' },
             { command: 'sys', description: 'Pin, RAM, CPU, Keep-Awake & Extension' },
+            { command: 'drl', description: 'Trạng thái DRL Watchdog, RAM/Swap & driver' },
             { command: 'lock', description: 'Hạ sáng 0%, khóa & tắt màn hình' },
             { command: 'awake', description: 'Bật/tắt giữ thức (/awake on|off)' },
             { command: 'extreload', description: 'Reload browser extension từ xa' },
@@ -1273,7 +1470,12 @@ Hãy kiểm tra file vừa gửi.`;
       console.error('[telegram] startup check failed:', lastPollError);
     }
 
+    if (outboundQueue.length > 0) {
+      scheduleOutboundFlush(1500);
+    }
+
     let firstPoll = true;
+    let consecutivePollErrors = 0;
     while (!signal.aborted) {
       try {
         const updates = await tgApi(
@@ -1281,10 +1483,18 @@ Hãy kiểm tra file vừa gửi.`;
           {
             offset: lastUpdateId ? lastUpdateId + 1 : undefined,
             timeout: config.pollTimeoutSec,
-            allowed_updates: ['message', 'edited_message']
+            allowed_updates: ['message', 'edited_message', 'callback_query']
           },
-          { signal, timeoutMs: (config.pollTimeoutSec + 10) * 1000 }
+          {
+            signal,
+            timeoutMs: (config.pollTimeoutSec + 10) * 1000,
+            forceClose: consecutivePollErrors > 0
+          }
         );
+        if (consecutivePollErrors > 0) {
+          logLine({ event: 'telegram.poll_recovered', recoveredAfterErrors: consecutivePollErrors });
+          consecutivePollErrors = 0;
+        }
         lastPollError = null;
         if (Array.isArray(updates)) {
           for (const upd of updates) {
@@ -1305,9 +1515,13 @@ Hãy kiểm tra file vừa gửi.`;
         firstPoll = false;
       } catch (error) {
         if (signal.aborted) break;
+        consecutivePollErrors += 1;
         lastPollError = String(error.message || error);
-        logLine({ event: 'telegram.poll_error', error: lastPollError });
-        await new Promise(r => setTimeout(r, 3000));
+        if (consecutivePollErrors === 1 || consecutivePollErrors % 10 === 0) {
+          logLine({ event: 'telegram.poll_error', error: lastPollError, streak: consecutivePollErrors });
+        }
+        const delayMs = Math.min(20000, 3000 * Math.pow(2, Math.min(consecutivePollErrors - 1, 3)));
+        await new Promise(r => setTimeout(r, delayMs));
       }
     }
   }
@@ -1369,7 +1583,7 @@ Hãy kiểm tra file vừa gửi.`;
     const formatted = title ? `**${String(title).trim()}**\n${body}` : body;
     recordProgressSent(conv.id, body);
     recordProgressSent(conv.id, formatted);
-    sendText(formatted).catch(err => {
+    sendTextReliable(formatted).catch(err => {
       logLine({ event: 'telegram.forward_error', error: String(err.message || err) });
     });
   }
@@ -1379,7 +1593,7 @@ Hãy kiểm tra file vừa gửi.`;
     const q = String(question || '').trim();
     if (!q || wasRecentlyForwarded(conv.id, q)) return;
     recordProgressSent(conv.id, q);
-    sendText(`❓ ${q}`).catch(err => {
+    sendTextReliable(`❓ ${q}`).catch(err => {
       logLine({ event: 'telegram.forward_error', error: String(err.message || err) });
     });
   }
@@ -1398,6 +1612,7 @@ Hãy kiểm tra file vừa gửi.`;
       targetPinned: isPinned(target),
       targetContinuous: target ? Boolean(target.continuous) : null,
       pendingInjectJobs: getPendingInjectJobs().length,
+      outboundQueueSize: outboundQueue.length,
       envFile
     };
   }

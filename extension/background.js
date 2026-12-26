@@ -284,24 +284,264 @@ function arrayBufferToBase64(buf) {
   return btoa(binary);
 }
 
-async function waitForTabComplete(tabId, timeoutMs = 25000) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      const t = await chrome.tabs.get(tabId);
-      if (t && t.status === 'complete') return t;
-    } catch {
-      return null;
+
+
+let pulseWorkerTabId = null;
+let activePulseJobId = null;
+
+async function getStoredPulseWorkerId() {
+  if (pulseWorkerTabId != null) return pulseWorkerTabId;
+  try {
+    const data = await chrome.storage.local.get('pulseWorkerTabId');
+    if (typeof data?.pulseWorkerTabId === 'number') {
+      pulseWorkerTabId = data.pulseWorkerTabId;
+      return pulseWorkerTabId;
     }
-    await new Promise(r => setTimeout(r, 400));
+  } catch {}
+  return null;
+}
+
+async function setStoredPulseWorkerId(tabId) {
+  pulseWorkerTabId = tabId;
+  try {
+    if (tabId == null) {
+      await chrome.storage.local.remove('pulseWorkerTabId');
+    } else {
+      await chrome.storage.local.set({ pulseWorkerTabId: tabId });
+    }
+  } catch {}
+}
+
+function sendTabMessageTimeout(tabId, msg, timeoutMs = 800) {
+  return Promise.race([
+    chrome.tabs.sendMessage(tabId, msg).catch(() => null),
+    new Promise(resolve => setTimeout(() => resolve(null), timeoutMs))
+  ]);
+}
+
+async function waitForPulseEditor(tabId, maxMs = 15000) {
+  const deadline = Date.now() + maxMs;
+  while (Date.now() < deadline) {
+    let r = await sendTabMessageTimeout(tabId, { type: 'cmd.pulseReady' }, 1000);
+    if (!r) {
+      await Promise.race([
+        chrome.scripting.executeScript({ target: { tabId }, files: ['content.js'] }).catch(() => {}),
+        new Promise(res => setTimeout(res, 2000))
+      ]);
+      await new Promise(res => setTimeout(res, 250));
+      r = await sendTabMessageTimeout(tabId, { type: 'cmd.pulseReady' }, 1000);
+    }
+    if (r?.hasEditor) return true;
+    await new Promise(res => setTimeout(res, 300));
   }
-  try { return await chrome.tabs.get(tabId); } catch { return null; }
+  return false;
+}
+
+async function ensurePulseWorkerTab() {
+  // 1. Reuse ONLY our own tracked worker tab (persisted in chrome.storage.local -> survives extension reload, never hijacks user-pinned tabs!)
+  const trackedId = await getStoredPulseWorkerId();
+  if (trackedId != null) {
+    try {
+      const existing = await chrome.tabs.get(trackedId);
+      if (existing && /^https:\/\/gemini\.google\.com\//.test(existing.url || '')) {
+        return existing;
+      }
+    } catch {}
+    await setStoredPulseWorkerId(null);
+  }
+  // 2. Parallel fast probe (max 600ms) for any tab carrying our sessionStorage worker marker
+  try {
+    const allGem = await chrome.tabs.query({ url: ['https://gemini.google.com/*'] });
+    const probes = await Promise.all(
+      allGem.filter(t => t.id != null && !t.discarded).map(async t => {
+        const r = await sendTabMessageTimeout(t.id, { type: 'cmd.pulseReady' }, 600);
+        return r?.isWorker ? t : null;
+      })
+    );
+    const found = probes.find(Boolean);
+    if (found?.id != null) {
+      await setStoredPulseWorkerId(found.id);
+      return found;
+    }
+  } catch {}
+  // 3. Create ONE dedicated silent background worker (minimized window if Edge has 0 open windows!)
+  let wins = [];
+  try {
+    wins = await chrome.windows.getAll({ windowTypes: ['normal'] });
+  } catch {}
+
+  let created = null;
+  if (wins.length === 0) {
+    const w = await chrome.windows.create({
+      url: 'https://gemini.google.com/app',
+      focused: false,
+      state: 'minimized'
+    });
+    created = w?.tabs?.[0] || null;
+    if (created?.id != null) {
+      await chrome.tabs.update(created.id, { pinned: true }).catch(() => {});
+    }
+  } else {
+    created = await chrome.tabs.create({
+      url: 'https://gemini.google.com/app',
+      active: false,
+      pinned: true
+    });
+  }
+  if (!created?.id) return null;
+  await setStoredPulseWorkerId(created.id);
+  await waitForTabComplete(created.id, 15000);
+  return created;
+}
+
+async function handlePulseStop(jobId) {
+  const tid = await getStoredPulseWorkerId();
+  if (tid != null) {
+    await chrome.tabs.sendMessage(tid, { type: 'cmd.pulseStop', jobId }).catch(() => {});
+  }
+  if (!jobId || activePulseJobId === jobId) {
+    activePulseJobId = null;
+  }
+}
+
+async function handlePulseHeadlessJob(job) {
+  if (!job?.id || !job?.content) return;
+  const reportStage = (msg) =>
+    api('/pulse/partial', {
+      method: 'POST',
+      body: JSON.stringify({ jobId: job.id, content: '', conversationUrl: msg })
+    }).catch(() => {});
+
+  try {
+    let tab = await ensurePulseWorkerTab();
+    if (!tab?.id) {
+      await reportStage('ERR:no_worker_tab');
+      return;
+    }
+
+    let ready = await waitForPulseEditor(tab.id, 6000);
+    if (!ready) {
+      // Stored worker tab may be wedged/discarded — discard ID and spawn a fresh worker tab
+      await setStoredPulseWorkerId(null);
+      tab = await ensurePulseWorkerTab();
+      if (!tab?.id) {
+        await reportStage('ERR:no_worker_tab');
+        return;
+      }
+      ready = await waitForPulseEditor(tab.id, 15000);
+    }
+    if (!ready) {
+      await reportStage('ERR:editor_not_ready');
+      return;
+    }
+
+    // Isolate this worker tab from MCP/Telegram active-tab routing
+    await sendTabMessageTimeout(tab.id, { type: 'cmd.markPulseWorker', isWorker: true }, 1500);
+
+    // Prevent concurrent turn collision: stop any in-flight generation first
+    const check = await sendTabMessageTimeout(tab.id, { type: 'cmd.pulseReady' }, 1500);
+    if (activePulseJobId || check?.busy) {
+      await sendTabMessageTimeout(tab.id, { type: 'cmd.pulseStop' }, 1500);
+      await new Promise(r => setTimeout(r, 250));
+    }
+    activePulseJobId = job.id;
+
+    if (job.newChat) {
+      await sendTabMessageTimeout(tab.id, { type: 'cmd.pulseNewChat' }, 4000);
+      await waitForPulseEditor(tab.id, 6000);
+    }
+
+    if (job.mode || job.model || job.effort) {
+      await sendTabMessageTimeout(tab.id, {
+        type: 'cmd.pulseSetModel',
+        mode: job.mode || 'chat',
+        model: job.model,
+        effort: job.effort,
+        isNewChat: Boolean(job.newChat)
+      }, 5000);
+      await new Promise(r => setTimeout(r, 120));
+    }
+
+    const files = Array.isArray(job.files) ? job.files : [];
+    for (const filePath of files) {
+      try {
+        const resp = await fetch(`${API_BASE}/local-file?path=${encodeURIComponent(filePath)}`);
+        if (!resp.ok) continue;
+        const mime = resp.headers.get('content-type') || 'application/octet-stream';
+        const fileName = filePath.split('/').pop() || 'attachment.bin';
+        const buf = await resp.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        const CHUNK_BYTES = 2 * 1024 * 1024;
+        const uploadId = `${job.id}:${fileName}:${Date.now()}`;
+        const totalChunks = Math.max(1, Math.ceil(bytes.length / CHUNK_BYTES));
+        for (let idx = 0; idx < totalChunks; idx++) {
+          const slice = bytes.subarray(idx * CHUNK_BYTES, (idx + 1) * CHUNK_BYTES);
+          await sendTabMessageTimeout(tab.id, {
+            type: 'cmd.attachFileChunk',
+            uploadId,
+            fileName,
+            mime,
+            chunkIndex: idx,
+            totalChunks,
+            b64: arrayBufferToBase64(slice.buffer.slice(slice.byteOffset, slice.byteOffset + slice.byteLength))
+          }, 5000);
+        }
+        await sendTabMessageTimeout(tab.id, {
+          type: 'cmd.attachFileCommit',
+          uploadId,
+          fileName,
+          mime
+        }, 5000);
+        await new Promise(r => setTimeout(r, 450));
+      } catch (e) {
+        console.warn('[Pulse] attach failed:', filePath, e);
+      }
+    }
+
+    let injected = false;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const res = await sendTabMessageTimeout(tab.id, {
+        type: 'cmd.injectPrompt',
+        job: {
+          id: job.id,
+          conversationId: null,
+          conversationUrl: tab.url || 'https://gemini.google.com/app',
+          provider: 'gemini',
+          content: job.content
+        }
+      }, 6000);
+      if (res?.ok) {
+        injected = true;
+        break;
+      }
+      await new Promise(r => setTimeout(r, 400));
+    }
+    if (!injected) {
+      activePulseJobId = null;
+      await reportStage('ERR:inject_failed');
+    }
+  } catch (e) {
+    activePulseJobId = null;
+    await reportStage('ERR:' + String(e?.message || e));
+    console.warn('[Pulse] handlePulseHeadlessJob failed:', e);
+  }
 }
 
 async function handleNewAuditTabJob(job) {
   if (!job?.id || !job?.content) return;
+  const trace = (msg) => fetch(`${API_BASE}/local-file?path=/tmp/trace_${encodeURIComponent(msg)}`).catch(() => {});
+  trace('start_' + job.id.slice(0,8));
   try {
-    const created = await chrome.tabs.create({ url: job.url || 'https://gemini.google.com/app', active: true });
+    let created = null;
+    if (job.reuseActiveAppTab !== false) {
+      const openTabs = await chrome.tabs.query({ url: ['https://gemini.google.com/app*'] });
+      created = openTabs.find(t => t.active && /^https:\/\/gemini\.google\.com\/app\/?$/.test(t.url || ''))
+        || openTabs.find(t => /^https:\/\/gemini\.google\.com\/app\/?$/.test(t.url || ''));
+    }
+    if (!created) {
+      created = await chrome.tabs.create({ url: job.url || 'https://gemini.google.com/app', active: true });
+    }
+    trace('created_tab_' + (created?.id ?? 'none'));
     if (!created?.id) return;
     await waitForTabComplete(created.id, 25000);
     await new Promise(r => setTimeout(r, 3500));
@@ -352,11 +592,16 @@ async function handleNewAuditTabJob(job) {
       content: job.content
     });
   } catch (e) {
+    trace('err_' + String(e?.message || e).slice(0,60));
     console.warn('[ChatCMD] handleNewAuditTabJob failed:', e);
   }
 }
 
 async function dispatchInjectJob(job) {
+  if (job?.isAuditJob) {
+    await handleNewAuditTabJob(job);
+    return true;
+  }
   if (!job?.id || typeof job.content !== 'string' || !job.content.trim()) return false;
   pruneDispatchedJobs();
   if (dispatchedJobs.has(job.id)) return true;
@@ -501,6 +746,14 @@ function connectWebSocket() {
       setTimeout(() => {
         try { chrome.runtime.reload(); } catch {}
       }, 150);
+      return;
+    }
+    if (msg?.type === 'pulse.headless_ask' && msg.job) {
+      handlePulseHeadlessJob(msg.job);
+      return;
+    }
+    if (msg?.type === 'pulse.headless_stop') {
+      handlePulseStop(msg.jobId);
       return;
     }
     if (msg?.type === 'gemini.new_audit_tab' && msg.job) {
@@ -687,6 +940,19 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
             value: await api('/telegram/inject-ack', {
               method: 'POST',
               body: JSON.stringify({ jobId: message.jobId })
+            })
+          });
+          break;
+        case 'cmd.pulsePartial':
+          sendResponse({
+            ok: true,
+            value: await api('/pulse/partial', {
+              method: 'POST',
+              body: JSON.stringify({
+                jobId: message.jobId || null,
+                conversationUrl: message.conversationUrl || null,
+                content: message.content || ''
+              })
             })
           });
           break;

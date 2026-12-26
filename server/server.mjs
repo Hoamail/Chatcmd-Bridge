@@ -29,6 +29,7 @@ import { exec, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { createCuaClient, CuaError } from './cua.mjs';
 import { createResearchTools, RESEARCH_TOOL_DEFS, RESEARCH_TOOL_ANNOTATIONS } from './research.mjs';
+import { createDevTools, DEVTOOLS_TOOL_DEFS, DEVTOOLS_TOOL_ANNOTATIONS } from './devtools.mjs';
 import { createTelegramBridge } from './telegram.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -52,7 +53,7 @@ const ACTIVE_TTL_MS = Number(process.env.ACTIVE_TTL_MS || 120000);
 const DEFAULT_CONTINUOUS = process.env.DEFAULT_CONTINUOUS !== '0';
 const MAX_SESSIONS = Number(process.env.MAX_SESSIONS || 200);
 const SESSION_TTL_MS = Number(process.env.SESSION_TTL_MS || 30 * 60 * 1000);
-const MAX_EVENTS_PER_CONV = Number(process.env.MAX_EVENTS_PER_CONV || 200);
+const MAX_EVENTS_PER_CONV = Number(process.env.MAX_EVENTS_PER_CONV || 100);
 const SAVE_DEBOUNCE_MS = Number(process.env.SAVE_DEBOUNCE_MS || 2000);
 const CONV_IDLE_PRUNE_MS = Number(process.env.CONV_IDLE_PRUNE_MS || 7 * 24 * 60 * 60 * 1000);
 // Last-resort adoption when no tab announced itself: the newest verified chat
@@ -77,6 +78,7 @@ const KEEP_AWAKE = process.env.KEEP_AWAKE !== '0';
 const KEEP_AWAKE_WHAT = String(process.env.KEEP_AWAKE_WHAT || 'sleep:idle:handle-lid-switch').trim();
 const cua = CUA_ENABLED ? createCuaClient({ log: entry => logLine(entry) }) : null;
 const research = createResearchTools({ here: HERE, workspace: WORKSPACE, log: entry => logLine(entry) });
+const devtools = createDevTools({ workspacePath, WORKSPACE });
 
 function loadOrCreateToken() {
   try {
@@ -96,6 +98,38 @@ const sessions = new Map();
 const pairCodes = new Map();
 /** conversationId -> conversation */
 const conversations = new Map();
+const pulseReplies = new Map();
+let lastEdgeWakeAt = 0;
+
+async function ensureEdgeAwake(maxWaitMs = 15000) {
+  if (subscribers.size > 0) return true;
+  const now = Date.now();
+  if (now - lastEdgeWakeAt > 5000) {
+    lastEdgeWakeAt = now;
+    try {
+      const child = spawn('bash', ['/home/huyhoang/projectcore-pulse/wake-edge-bg.sh'], {
+        detached: true,
+        stdio: 'ignore',
+        env: {
+          ...process.env,
+          DISPLAY: process.env.DISPLAY || ':0',
+          DBUS_SESSION_BUS_ADDRESS: process.env.DBUS_SESSION_BUS_ADDRESS || 'unix:path=/run/user/1000/bus',
+          FORCE_WAKE: '1'
+        }
+      });
+      child.unref();
+      logLine({ event: 'edge.auto_wake_triggered' });
+    } catch (e) {
+      logLine({ event: 'edge.auto_wake_error', error: String(e?.message || e) });
+    }
+  }
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    if (subscribers.size > 0) return true;
+    await new Promise(r => setTimeout(r, 250));
+  }
+  return subscribers.size > 0;
+} // jobId -> { status, content, conversationUrl, createdAt, repliedAt }
 /** conversationUrl -> conversationId */
 const urlToConversation = new Map();
 /** provider -> Map<url, at> (multi-tab live announces from extension) */
@@ -640,6 +674,7 @@ function loadState() {
         verificationId: s.verificationId || null,
         provider: s.provider || providerFromUrl(s.conversationUrl) || 'chatgpt',
         slot: s.slot || null,
+        profile: s.profile || 'full',
         lastSource: s.lastSource || null,
         lastDecisionAt: s.lastDecisionAt || 0
       });
@@ -656,10 +691,16 @@ function loadState() {
 // not logged.
 function argSummary(name, args) {
   const out = {};
-  for (const key of ['routeKey', 'conversationUrl', 'chatgptConversationUrl', 'verificationId', 'path', 'cwd', 'name', 'timeoutMs', 'provider', 'topic_slug', 'project_id', 'template_slug', 'url']) {
+  for (const key of ['routeKey', 'conversationUrl', 'chatgptConversationUrl', 'verificationId', 'path', 'cwd', 'name', 'timeoutMs', 'provider', 'topic_slug', 'project_id', 'template_slug', 'url', 'jobId', 'pattern']) {
     if (args?.[key] !== undefined) out[key] = String(args[key]).slice(0, 200);
   }
-  if (name === 'shell_run' && typeof args?.command === 'string') out.commandChars = args.command.length;
+  if ((name === 'shell_run' || name === 'proc_start') && typeof args?.command === 'string') out.commandChars = args.command.length;
+  if (name === 'fs_edit_patch' && Array.isArray(args?.edits)) out.editsCount = args.edits.length;
+  if (name === 'fs_read_batch' && Array.isArray(args?.files)) out.filesCount = args.files.length;
+  if (name === 'edit_and_check') {
+    if (Array.isArray(args?.patches)) out.patchesCount = args.patches.length;
+    if (typeof args?.checkCommand === 'string') out.checkCommandChars = args.checkCommand.length;
+  }
   if (name === 'research_fetch_sources' && Array.isArray(args?.sources)) out.sourcesCount = args.sources.length;
   if (name === 'studio_save_script_review' && typeof args?.markdown_text === 'string') out.markdownChars = args.markdown_text.length;
   if (name === 'studio_save_html_template' && typeof args?.html_content === 'string') out.htmlChars = args.html_content.length;
@@ -902,13 +943,15 @@ const TOOLS = [
   {
     name: 'shell_run',
     description:
-      'Run a shell command in the workspace and return exit code, stdout and stderr. Use for builds, tests and git.',
+      'Run a shell command in the workspace and return exit code, stdout and stderr. Large outputs are smart-truncated (head+tail) with full output saved to a logFile.',
     inputSchema: {
       type: 'object',
       properties: {
         command: { type: 'string' },
         cwd: { type: 'string' },
-        timeoutMs: { type: 'integer', minimum: 1000, maximum: 600000 }
+        timeoutMs: { type: 'integer', minimum: 1000, maximum: 600000 },
+        maxOutputChars: { type: 'integer', minimum: 1000, maximum: 60000 },
+        fullOutput: { type: 'boolean' }
       },
       required: ['command'],
       additionalProperties: false
@@ -941,6 +984,7 @@ const TOOLS = [
       additionalProperties: false
     }
   },
+  ...DEVTOOLS_TOOL_DEFS,
   ...RESEARCH_TOOL_DEFS
 ];
 
@@ -962,6 +1006,7 @@ const TOOL_ANNOTATIONS = {
   shell_run: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
   git_run: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
   telegram_send: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
+  ...DEVTOOLS_TOOL_ANNOTATIONS,
   ...RESEARCH_TOOL_ANNOTATIONS
 };
 for (const tool of TOOLS) {
@@ -978,6 +1023,76 @@ for (const tool of TOOLS) {
 }
 
 const TOOL_INDEX = new Map(TOOLS.map(t => [t.name, t]));
+
+const CORE_SESSION_TOOLS = ['activity_connect', 'verify_connect', 'agent_progress', 'agent_continuous_wait'];
+const DEV_PROFILE_TOOLS = [
+  ...CORE_SESSION_TOOLS,
+  'fs_list',
+  'fs_read_text',
+  'fs_read_batch',
+  'fs_write_text',
+  'fs_edit_patch',
+  'fs_grep',
+  'fs_stat',
+  'edit_and_check',
+  'shell_run',
+  'proc_start',
+  'proc_tail',
+  'proc_stop',
+  'proc_list',
+  'git_run'
+];
+const PC_PROFILE_TOOLS = [
+  ...DEV_PROFILE_TOOLS,
+  'cua_tools_list',
+  'cua_tool_schema',
+  'cua_inspect',
+  'cua_act',
+  'telegram_send'
+];
+const RESEARCH_PROFILE_TOOLS = [
+  ...CORE_SESSION_TOOLS,
+  'fs_list',
+  'fs_read_text',
+  'fs_read_batch',
+  'fs_write_text',
+  'fs_grep',
+  'telegram_send',
+  ...RESEARCH_TOOL_DEFS.map(t => t.name)
+];
+
+const MCP_PROFILE_SETS = {
+  full: null,
+  dev: new Set(DEV_PROFILE_TOOLS),
+  pc: new Set(PC_PROFILE_TOOLS),
+  research: new Set(RESEARCH_PROFILE_TOOLS)
+};
+
+function resolveMcpProfile(raw) {
+  const key = String(raw || '').trim().toLowerCase();
+  return Object.prototype.hasOwnProperty.call(MCP_PROFILE_SETS, key) ? key : 'full';
+}
+
+function toolsForProfile(profile) {
+  const set = MCP_PROFILE_SETS[resolveMcpProfile(profile)];
+  return set ? TOOLS.filter(t => set.has(t.name)) : TOOLS;
+}
+
+function instructionsForProfile(profile) {
+  const p = resolveMcpProfile(profile);
+  const toolNames = toolsForProfile(p).map(t => t.name).join(', ');
+  const profileNote = p === 'full' ? '' : `Active MCP profile: "${p}" (${toolsForProfile(p).length} tools). `;
+  return (
+    profileNote +
+    `You have direct local tools (${toolNames}). ` +
+    'Dev tool best practices: prefer edit_and_check (atomic multi-file patch + verify with optional rollbackOnFail) or fs_edit_patch over fs_write_text for editing existing files; use fs_grep for fast ripgrep search and fs_read_batch to read multiple files in one call; shell_run smart-truncates large outputs (head+tail) and saves full logs inside workspace (.cache/chatcmd-logs) readable via fs_read_text; use proc_start/proc_tail/proc_stop/proc_list for long-running background jobs (>15s), except RAM-heavy jobs (>512MB like Blender/ML) which should run via systemd-run --user --scope to avoid the bridge cgroup MemoryMax=1G limit. ' +
+    'Never claim you lack file/shell access. Call activity_connect first; if status=waiting_for_browser, show "Mã ghép nối: <code>" and retry. ' +
+    'After status=connected call verify_connect. Pass the returned routeKey on every subsequent tool call so multi-chat routing stays 100% deterministic. ' +
+    'Mode rules: When continuousInteraction.enabled=true (Chat mode), call agent_progress every 5-8 tool calls, wrap up turns within ~90s, and call agent_continuous_wait when done. ' +
+    'When continuousInteraction.enabled=false (Task mode), there is NO tool-call streak limit or forced checkpoint/turn-wrap restriction—run as many tool calls as needed to finish the task cleanly, and do NOT call agent_continuous_wait. ' +
+    'Panel messages are redelivered until acknowledgedImmediateMessageIds is passed to agent_progress.'
+  );
+}
 
 function text(value) {
   return [{ type: 'text', text: typeof value === 'string' ? value : JSON.stringify(value, null, 2) }];
@@ -1091,6 +1206,10 @@ function driverResult(toolName, tool, result) {
 
 async function callTool(session, name, args) {
   if (!TOOL_INDEX.has(name)) throw new Error(`tool_not_found: ${name}`);
+  const profileSet = MCP_PROFILE_SETS[resolveMcpProfile(session?.profile)];
+  if (profileSet && !profileSet.has(name)) {
+    throw new Error(`tool_not_in_profile: ${name} (active profile: ${session?.profile || 'full'})`);
+  }
   requireBound(session, name, args);
 
   switch (name) {
@@ -1276,22 +1395,18 @@ async function callTool(session, name, args) {
     }
 
     case 'shell_run': {
-      const cwd = args.cwd ? workspacePath(args.cwd) : WORKSPACE;
-      const timeout = Math.min(Math.max(Number(args.timeoutMs) || 120000, 1000), 600000);
-      return await new Promise(resolve => {
-        exec(
-          String(args.command),
-          { cwd, timeout, maxBuffer: 4 * 1024 * 1024, windowsHide: true, shell: process.platform === 'win32' ? 'cmd.exe' : '/bin/sh' },
-          (error, stdout, stderr) => {
-            resolve({
-              exitCode: error?.code ?? 0,
-              timedOut: Boolean(error?.killed),
-              stdout: String(stdout || '').slice(-60000),
-              stderr: String(stderr || '').slice(-20000)
-            });
-          }
-        );
-      });
+      return await devtools.runShellSmart(args);
+    }
+
+    case 'fs_edit_patch':
+    case 'fs_grep':
+    case 'fs_read_batch':
+    case 'proc_start':
+    case 'proc_tail':
+    case 'proc_stop':
+    case 'proc_list':
+    case 'edit_and_check': {
+      return await devtools.call(name, args);
     }
 
     case 'git_run': {
@@ -1387,7 +1502,8 @@ async function callTool(session, name, args) {
 
 // ---------------------------------------------------------------- MCP transport
 
-async function handleMcp(req, res, token, slot = null) {
+async function handleMcp(req, res, token, slot = null, profile = 'full') {
+  const activeProfile = resolveMcpProfile(profile);
   if (!safeEqual(token, MCP_TOKEN)) {
     return sendJson(res, 401, { error: 'invalid token' });
   }
@@ -1422,6 +1538,7 @@ async function handleMcp(req, res, token, slot = null) {
   let session = sessionId ? sessions.get(sessionId) : null;
   if (session) {
     if (slot) session.slot = slot;
+    session.profile = activeProfile;
     touchSession(session);
   }
 
@@ -1511,6 +1628,7 @@ async function handleMcp(req, res, token, slot = null) {
           verificationId: null,
           provider: providerFromRequest(req),
           slot: slot || null,
+          profile: activeProfile,
           lastSource: null,
           lastDecisionAt: 0
         };
@@ -1526,7 +1644,7 @@ async function handleMcp(req, res, token, slot = null) {
         sessions.set(sessionId, session);
         pruneSessions();
         scheduleSave();
-        logLine({ event: 'session.created', sessionId, slot: session.slot, provider: session.provider });
+        logLine({ event: 'session.created', sessionId, slot: session.slot, profile: session.profile, provider: session.provider });
       }
       const requested = msg.params?.protocolVersion;
       emit({
@@ -1535,14 +1653,8 @@ async function handleMcp(req, res, token, slot = null) {
         result: {
           protocolVersion: typeof requested === 'string' ? requested : PROTOCOL_FALLBACK,
           capabilities: { tools: { listChanged: false }, resources: {} },
-          serverInfo: { name: 'chatcmd-bridge', version: '0.3.1' },
-          instructions:
-            'You have direct local workspace, shell, research, and Studio Co-Pilot tools (fs_list, fs_read_text, fs_write_text, shell_run, git_run, cua_*, web_fetch, research_fetch_sources, research_save_pack, research_list_packs, studio_save_project_brief, studio_save_script_review, studio_save_html_template). ' +
-            'Never claim you lack file/shell access. Call activity_connect first; if status=waiting_for_browser, show "Mã ghép nối: <code>" and retry. ' +
-            'After status=connected call verify_connect. Pass the returned routeKey on every subsequent tool call so multi-chat routing stays 100% deterministic. ' +
-            'Mode rules: When continuousInteraction.enabled=true (Chat mode), call agent_progress every 5-8 tool calls, wrap up turns within ~90s, and call agent_continuous_wait when done. ' +
-            'When continuousInteraction.enabled=false (Task mode), there is NO tool-call streak limit or forced checkpoint/turn-wrap restriction—run as many tool calls as needed to finish the task cleanly, and do NOT call agent_continuous_wait. ' +
-            'Panel messages are redelivered until acknowledgedImmediateMessageIds is passed to agent_progress.'
+          serverInfo: { name: 'chatcmd-bridge', version: '0.4.1' },
+          instructions: instructionsForProfile(session.profile)
         }
       });
       continue;
@@ -1565,6 +1677,7 @@ async function handleMcp(req, res, token, slot = null) {
           verificationId: null,
           provider: providerFromRequest(req),
           slot: slot || null,
+          profile: activeProfile,
           lastSource: null,
           lastDecisionAt: 0
         };
@@ -1580,7 +1693,7 @@ async function handleMcp(req, res, token, slot = null) {
         sessions.set(sessionId, session);
         pruneSessions();
         scheduleSave();
-        logLine({ event: 'session.resurrected', sessionId, slot: session.slot, provider: session.provider });
+        logLine({ event: 'session.resurrected', sessionId, slot: session.slot, profile: session.profile, provider: session.provider });
       } else {
         emit({ jsonrpc: '2.0', id: msg.id, error: { code: -32000, message: 'Session ID is required' } });
         continue;
@@ -1598,7 +1711,7 @@ async function handleMcp(req, res, token, slot = null) {
           emit({ jsonrpc: '2.0', id: msg.id, result: {} });
           break;
         case 'tools/list':
-          emit({ jsonrpc: '2.0', id: msg.id, result: { tools: TOOLS } });
+          emit({ jsonrpc: '2.0', id: msg.id, result: { tools: toolsForProfile(session.profile) } });
           break;
         case 'tools/call': {
           const name = msg.params?.name;
@@ -2045,6 +2158,18 @@ async function handleActivity(req, res, url) {
 
   if (p === '/api/activity/v1/telegram/reply' && req.method === 'POST') {
     const body = JSON.parse(await readBody(req));
+    const jid = String(body?.jobId || '');
+    if (jid.startsWith('pulse-')) {
+      const prev = pulseReplies.get(jid) || { createdAt: Date.now() };
+      pulseReplies.set(jid, {
+        ...prev,
+        status: 'done',
+        content: String(body?.content || '').trim(),
+        conversationUrl: body?.conversationUrl || prev.conversationUrl || '',
+        repliedAt: Date.now()
+      });
+      return sendJson(res, 200, { ok: true, forwarded: false, pulse: true });
+    }
     const out = await telegram.handleWebReply(body || {});
     return sendJson(res, 200, out);
   }
@@ -2254,6 +2379,9 @@ async function handleActivity(req, res, url) {
       ackedAt: null,
       repliedAt: null
     };
+    if (subscribers.size === 0) {
+      await ensureEdgeAwake(15000);
+    }
     broadcastAll({ type: 'telegram.inject', job });
     logLine({ event: 'local.inject_dispatched', jobId: job.id, conversationId: conv.id, chars: content.length });
     return sendJson(res, 200, { ok: true, job });
@@ -2272,10 +2400,18 @@ async function handleActivity(req, res, url) {
     }
     const ext = path.extname(resolved).toLowerCase();
     const mimeMap = {
-      '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm',
-      '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png',
-      '.py': 'text/x-python', '.json': 'application/json', '.txt': 'text/plain',
-      '.md': 'text/markdown', '.sh': 'text/x-shellscript', '.ass': 'text/plain'
+      '.mp4': 'video/mp4', '.mov': 'video/quicktime', '.webm': 'video/webm', '.mkv': 'video/x-matroska',
+      '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.png': 'image/png', '.webp': 'image/webp', '.gif': 'image/gif', '.bmp': 'image/bmp', '.svg': 'image/svg+xml',
+      '.ogg': 'audio/ogg', '.opus': 'audio/ogg', '.wav': 'audio/wav', '.mp3': 'audio/mpeg', '.m4a': 'audio/mp4', '.flac': 'audio/flac',
+      '.pdf': 'application/pdf', '.doc': 'application/msword', '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+      '.xls': 'application/vnd.ms-excel', '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+      '.ppt': 'application/vnd.ms-powerpoint', '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+      '.csv': 'text/csv', '.rtf': 'application/rtf',
+      '.py': 'text/x-python', '.js': 'text/javascript', '.mjs': 'text/javascript', '.ts': 'text/typescript', '.tsx': 'text/typescript', '.jsx': 'text/javascript',
+      '.json': 'application/json', '.yaml': 'text/yaml', '.yml': 'text/yaml', '.toml': 'text/plain', '.xml': 'application/xml',
+      '.html': 'text/html', '.css': 'text/css', '.sql': 'text/plain', '.c': 'text/plain', '.cpp': 'text/plain', '.h': 'text/plain', '.rs': 'text/plain', '.go': 'text/plain', '.java': 'text/plain',
+      '.txt': 'text/plain', '.md': 'text/markdown', '.sh': 'text/x-shellscript', '.bash': 'text/x-shellscript', '.log': 'text/plain', '.ini': 'text/plain', '.conf': 'text/plain', '.ass': 'text/plain', '.srt': 'text/plain',
+      '.zip': 'application/zip', '.tar': 'application/x-tar', '.gz': 'application/gzip'
     };
     const mime = mimeMap[ext] || 'application/octet-stream';
     const stat = fs.statSync(resolved);
@@ -2340,6 +2476,89 @@ async function handleActivity(req, res, url) {
     broadcastAll({ type: 'bridge.reload_extension', at });
     logLine({ event: 'extension.reload_requested', subscribers: count });
     return sendJson(res, 200, { ok: true, subscribers: count, at });
+  }
+
+  if (p === '/api/activity/v1/pulse/ask' && req.method === 'POST') {
+    let body;
+    try {
+      body = JSON.parse(await readBody(req));
+    } catch {
+      return sendJson(res, 400, { error: 'invalid json' });
+    }
+    const files = Array.isArray(body?.files) ? body.files.map(String).filter(Boolean) : [];
+    const content = String(body?.content || '').trim() || (files.length ? 'Hãy xem tệp đính kèm và trả lời ngắn gọn bằng tiếng Việt.' : '');
+    const mode = String(body?.mode || 'chat').toLowerCase() === 'task' ? 'task' : 'chat';
+    const model = String(body?.model || 'auto').toLowerCase();
+    const effort = String(body?.effort || 'low').toLowerCase();
+    const newChat = Boolean(body?.newChat);
+    if (!content) return sendJson(res, 400, { error: 'content required' });
+
+    const now = Date.now();
+    for (const [k, v] of pulseReplies.entries()) {
+      if (now - (v.createdAt || 0) > 3600000) pulseReplies.delete(k);
+    }
+
+    const jobId = 'pulse-' + crypto.randomUUID();
+    const job = {
+      id: jobId,
+      content,
+      files,
+      mode,
+      model,
+      effort,
+      newChat,
+      createdAt: now
+    };
+    pulseReplies.set(jobId, { status: 'streaming', content: '', conversationUrl: '', createdAt: now });
+    if (subscribers.size === 0) {
+      await ensureEdgeAwake(15000);
+    }
+    broadcastAll({ type: 'pulse.headless_ask', job });
+    logLine({ event: 'pulse.headless_dispatched', jobId, mode, model, effort, newChat, files: files.length, chars: content.length });
+    return sendJson(res, 200, { ok: true, jobId, mode: 'headless', geminiMode: mode });
+  }
+
+  if (p === '/api/activity/v1/pulse/stop' && req.method === 'POST') {
+    let body = {};
+    try {
+      body = JSON.parse(await readBody(req));
+    } catch {}
+    const jid = String(body?.jobId || '');
+    const prev = jid ? pulseReplies.get(jid) : null;
+    if (prev && prev.status === 'streaming') {
+      pulseReplies.set(jid, { ...prev, status: 'stopped', updatedAt: Date.now() });
+    }
+    broadcastAll({ type: 'pulse.headless_stop', jobId: jid });
+    logLine({ event: 'pulse.headless_stop', jobId: jid });
+    return sendJson(res, 200, { ok: true, jobId: jid });
+  }
+
+  if (p === '/api/activity/v1/pulse/partial' && req.method === 'POST') {
+    let body;
+    try {
+      body = JSON.parse(await readBody(req));
+    } catch {
+      return sendJson(res, 400, { error: 'invalid json' });
+    }
+    const jid = String(body?.jobId || '');
+    const prev = pulseReplies.get(jid);
+    if (prev && prev.status !== 'done') {
+      pulseReplies.set(jid, {
+        ...prev,
+        status: 'streaming',
+        content: String(body?.content || ''),
+        conversationUrl: body?.conversationUrl || prev.conversationUrl || '',
+        updatedAt: Date.now()
+      });
+    }
+    return sendJson(res, 200, { ok: true });
+  }
+
+  if (p === '/api/activity/v1/pulse/reply' && req.method === 'GET') {
+    const jobId = url.searchParams.get('jobId') || '';
+    const entry = pulseReplies.get(jobId);
+    if (!entry) return sendJson(res, 404, { ok: false, error: 'job not found' });
+    return sendJson(res, 200, { ok: true, jobId, ...entry });
   }
 
   if (p === '/api/activity/v1/status' && req.method === 'GET') {
@@ -2834,12 +3053,26 @@ const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, `http://${req.headers.host || '127.0.0.1'}`);
   try {
     if (url.pathname.startsWith('/mcp/')) {
-      const rest = url.pathname.slice('/mcp/'.length);
-      const slotMatch = rest.match(/^([^/]+)\/s\/([A-Za-z0-9_-]{1,32})\/?$/);
-      if (slotMatch) {
-        return await handleMcp(req, res, slotMatch[1], slotMatch[2]);
+      const rest = url.pathname.slice('/mcp/'.length).replace(/\/+$/, '');
+      const queryProfile = url.searchParams.get('profile');
+      // Supported routes:
+      //   /mcp/<token>
+      //   /mcp/<token>/s/<slot>
+      //   /mcp/<token>/p/<profile>  or  /mcp/<token>/<profile>
+      //   /mcp/<token>/p/<profile>/s/<slot>  or  /mcp/<token>/<profile>/s/<slot>
+      const profileSlotMatch = rest.match(/^([^/]+)\/(?:p\/)?(full|dev|pc|research)\/s\/([A-Za-z0-9_-]{1,32})$/);
+      if (profileSlotMatch) {
+        return await handleMcp(req, res, profileSlotMatch[1], profileSlotMatch[3], profileSlotMatch[2]);
       }
-      return await handleMcp(req, res, rest.replace(/\/+$/, ''), null);
+      const profileOnlyMatch = rest.match(/^([^/]+)\/(?:p\/)?(full|dev|pc|research)$/);
+      if (profileOnlyMatch) {
+        return await handleMcp(req, res, profileOnlyMatch[1], null, profileOnlyMatch[2]);
+      }
+      const slotMatch = rest.match(/^([^/]+)\/s\/([A-Za-z0-9_-]{1,32})$/);
+      if (slotMatch) {
+        return await handleMcp(req, res, slotMatch[1], slotMatch[2], queryProfile || 'full');
+      }
+      return await handleMcp(req, res, rest, null, queryProfile || 'full');
     }
     if (url.pathname === '/api/activity/v1/stream') {
       return sendJson(res, 426, { error: 'websocket upgrade required' });
@@ -3081,6 +3314,7 @@ function shutdown(signal) {
     clearTimeout(saveTimer);
     saveTimer = null;
   }
+  devtools.stopAll();
   stopKeepAwake();
   telegram.stop();
   flushState();

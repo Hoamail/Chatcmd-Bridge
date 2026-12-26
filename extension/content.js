@@ -83,13 +83,105 @@
       .join('\n');
   }
 
+  function texToReadable(tex) {
+    let s = String(tex || '').trim();
+    if (!s) return '';
+    for (let i = 0; i < 3; i++) {
+      s = s.replace(/\\(?:text|textrm|textbf|textit|mathrm|mathbf|mathit|operatorname|displaystyle)\s*\{([^{}]*)\}/g, '$1');
+      s = s.replace(/\\frac\s*\{([^{}]+)\}\s*\{([^{}]+)\}/g, '($1)/($2)');
+      s = s.replace(/\\sqrt\s*\{([^{}]+)\}/g, '√($1)');
+    }
+    const map = [
+      [/\\(?:ge|geq)\b/g, '≥'], [/\\(?:le|leq)\b/g, '≤'], [/\\(?:ne|neq)\b/g, '≠'],
+      [/\\approx\b/g, '≈'], [/\\equiv\b/g, '≡'], [/\\pm\b/g, '±'], [/\\mp\b/g, '∓'],
+      [/\\times\b/g, '×'], [/\\cdot\b/g, '·'], [/\\div\b/g, '÷'], [/\\infty\b/g, '∞'],
+      [/\\(?:to|rightarrow)\b/g, '→'], [/\\leftarrow\b/g, '←'],
+      [/\\Rightarrow\b/g, '⇒'], [/\\Leftrightarrow\b/g, '⇔'],
+      [/\\sum\b/g, '∑'], [/\\prod\b/g, '∏'], [/\\int\b/g, '∫'], [/\\partial\b/g, '∂'],
+      [/\\Delta\b/g, 'Δ'], [/\\delta\b/g, 'δ'], [/\\alpha\b/g, 'α'], [/\\beta\b/g, 'β'],
+      [/\\gamma\b/g, 'γ'], [/\\theta\b/g, 'θ'], [/\\lambda\b/g, 'λ'], [/\\mu\b/g, 'μ'],
+      [/\\pi\b/g, 'π'], [/\\sigma\b/g, 'σ'], [/\\omega\b/g, 'ω'], [/\\Omega\b/g, 'Ω'],
+      [/\\in\b/g, '∈'], [/\\notin\b/g, '∉'], [/\\subset\b/g, '⊂'], [/\\forall\b/g, '∀'], [/\\exists\b/g, '∃'],
+      [/\\(?:left|right|big|Big|bigg|Bigg)\b/g, ''],
+      [/\\(min|max|lim|log|ln|sin|cos|tan|cot|exp|inf|sup|det|dim|arg|deg|gcd|Pr)\b/g, '$1'],
+      [/\\[,;:!\s]/g, ' '],
+      [/\{([^{}]+)\}/g, '$1'],
+      [/\s+/g, ' ']
+    ];
+    for (const [re, rep] of map) s = s.replace(re, rep);
+    return s.trim();
+  }
+
+  function domToCleanText(root) {
+    const BLOCK_TAGS = new Set([
+      'P', 'DIV', 'SECTION', 'ARTICLE', 'HEADER', 'FOOTER', 'BLOCKQUOTE',
+      'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'UL', 'OL', 'LI', 'TR', 'HR', 'PRE', 'TABLE'
+    ]);
+    const out = [];
+    function walk(el) {
+      if (!el) return;
+      if (el.nodeType === 3) {
+        out.push(el.nodeValue || '');
+        return;
+      }
+      if (el.nodeType !== 1) return;
+      const tag = el.tagName;
+      if (tag === 'STYLE' || tag === 'SCRIPT' || tag === 'NOSCRIPT' || tag === 'SVG') return;
+      if (el.getAttribute('aria-hidden') === 'true' && !el.classList.contains('katex-html')) return;
+      if (el.classList.contains('katex-mathml') || el.classList.contains('cdk-visually-hidden')) return;
+      if (tag === 'BUTTON' && el.closest('code-block, .code-block, pre')) return;
+
+      // Clean inline/display KaTeX without touching live DOM or triggering reflow/MutationObserver
+      if (el.classList.contains('katex-display') || el.classList.contains('katex')) {
+        const isDisp = el.classList.contains('katex-display');
+        const ann = el.querySelector('annotation[encoding="application/x-tex"], annotation');
+        const rawTex = ann?.textContent || el.querySelector('.katex-html')?.textContent || el.textContent || '';
+        const clean = texToReadable(rawTex);
+        if (isDisp) out.push('\n' + clean + '\n');
+        else out.push(clean);
+        return;
+      }
+      if (tag === 'BR') {
+        out.push('\n');
+        return;
+      }
+      if (tag === 'PRE') {
+        out.push('\n```\n' + (el.textContent || '').replace(/^\n+|\n+$/g, '') + '\n```\n');
+        return;
+      }
+      const isBlock = BLOCK_TAGS.has(tag);
+      if (isBlock && out.length && !out[out.length - 1].endsWith('\n')) {
+        out.push('\n');
+      }
+      if (tag === 'LI') out.push('• ');
+      for (const child of el.childNodes) walk(child);
+      if (isBlock && out.length && !out[out.length - 1].endsWith('\n')) {
+        out.push('\n');
+      }
+    }
+    walk(root);
+    return out
+      .join('')
+      .replace(/[ \t]+\n/g, '\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+
   function extractReplyFromNode(node) {
     if (!node) return '';
     const inner =
       PROVIDER === 'gemini'
         ? node.querySelector('message-content .markdown, message-content, .model-response-text, .markdown')
         : node.querySelector('.markdown, [data-message-content]');
-    return ((inner || node).innerText || '').trim();
+    const target = inner || node;
+    if (!target.querySelector('.katex, .katex-display, math')) {
+      return (target.innerText || '').trim();
+    }
+    try {
+      return domToCleanText(target) || (target.innerText || '').trim();
+    } catch {
+      return (target.innerText || '').trim();
+    }
   }
 
   function extractLatestAssistantReply() {
@@ -124,7 +216,8 @@
   }
 
   async function tryBind(code) {
-    const url = conversationUrl();
+    const isPulseActive = Boolean(activeTelegramTurn && String(activeTelegramTurn.jobId || '').startsWith('pulse-'));
+    const url = conversationUrl() || (isPulseActive ? normalizeUrl(location.href) : null);
     if (!url) return;
     const key = `${url}:${code}`;
     if (tried.has(key)) return;
@@ -155,7 +248,13 @@
     return t.slice(0, 120);
   }
 
+  let isPulseWorkerTab = (() => {
+    try { return window.sessionStorage.getItem('__pulse_worker_tab') === '1'; } catch { return false; }
+  })();
+  let pulseLastState = { mode: null, model: null, effort: null };
+
   async function announceActive() {
+    if (isPulseWorkerTab) return;
     try {
       await rpc('cmd.active', { conversationUrl: conversationUrl(), provider: PROVIDER, title: extractTabTitle() });
     } catch {
@@ -293,7 +392,9 @@
       } catch {}
     }
 
-    if ((el.textContent || '').trim() !== text.trim()) {
+    const norm = s => String(s || '').replace(/\s+/g, ' ').trim();
+    const currentText = (el.innerText || el.textContent || '');
+    if (norm(currentText) !== norm(text)) {
       el.classList.remove('ql-blank');
       el.textContent = '';
       const lines = text.split(/\r?\n/);
@@ -331,6 +432,7 @@
       btn.click();
       return true;
     }
+    if (!(el.innerText || el.textContent || '').trim()) return false;
     const eventInit = {
       key: 'Enter',
       code: 'Enter',
@@ -339,24 +441,34 @@
       bubbles: true,
       cancelable: true
     };
+    // Dispatch only keydown (sending keypress+keyup alongside keydown causes double-submit in Gemini Quill).
     el.dispatchEvent(new KeyboardEvent('keydown', eventInit));
-    el.dispatchEvent(new KeyboardEvent('keypress', eventInit));
-    el.dispatchEvent(new KeyboardEvent('keyup', eventInit));
-    return false;
+    return true;
   }
 
   async function injectPromptIntoPage(job) {
     if (stopped || !job?.id || typeof job.content !== 'string') return false;
-    const currentUrl = conversationUrl();
-    if (!currentUrl || normalizeUrl(currentUrl) !== normalizeUrl(job.conversationUrl)) {
+    const isPulseJob = String(job.id || '').startsWith('pulse-');
+    const currentUrl = conversationUrl() || (isPulseJob ? normalizeUrl(location.href) : null);
+    if (!isPulseJob && (!currentUrl || normalizeUrl(currentUrl) !== normalizeUrl(job.conversationUrl))) {
       return false;
     }
     if (handledJobIds.has(job.id)) return true;
+    const nowTs = Date.now();
+    if (
+      globalThis.__cmdLastInject &&
+      globalThis.__cmdLastInject.text === job.content &&
+      nowTs - globalThis.__cmdLastInject.at < 3000
+    ) {
+      handledJobIds.add(job.id);
+      return true;
+    }
 
     const editor = findPromptInput();
     if (!editor) return false;
 
     handledJobIds.add(job.id);
+    globalThis.__cmdLastInject = { text: job.content, at: Date.now() };
     if (handledJobIds.size > 100) {
       const oldest = handledJobIds.values().next().value;
       handledJobIds.delete(oldest);
@@ -376,6 +488,7 @@
 
     let textToInject = job.content;
     if (
+      !isPulseJob &&
       PROVIDER === 'gemini' &&
       textToInject.trim() &&
       !textToInject.trim().startsWith('/') &&
@@ -385,10 +498,17 @@
     }
     setEditorText(editor, textToInject);
 
-    // Yield via unthrottled MessageChannel so Angular/React enables the Send button even under Win+L.
+    // Yield via unthrottled MessageChannel + short waits so Angular/React enables the Send button cleanly.
     let clicked = false;
-    for (let i = 0; i < 16; i++) {
+    for (let i = 0; i < 24; i++) {
       await fastYield();
+      if (i >= 8) {
+        await new Promise(r => setTimeout(r, 30));
+      }
+      if (!(editor.innerText || editor.textContent || '').trim()) {
+        clicked = true;
+        break;
+      }
       const btn = findSendButton();
       if (btn) {
         btn.click();
@@ -396,7 +516,7 @@
         break;
       }
     }
-    if (!clicked) {
+    if (!clicked && (editor.innerText || editor.textContent || '').trim()) {
       submitEditor(editor);
     }
 
@@ -413,7 +533,13 @@
   function syncUrlBaseline() {
     const currentUrl = conversationUrl();
     if (currentUrl !== lastKnownUrl) {
+      const isPulseNewChatTransition = Boolean(
+        activeTelegramTurn &&
+        String(activeTelegramTurn.jobId || '').startsWith('pulse-') &&
+        (!lastKnownUrl || /\/app\/?$/.test(lastKnownUrl) || (Date.now() - (activeTelegramTurn.startedAt || 0) < 20000))
+      );
       lastKnownUrl = currentUrl;
+      if (isPulseNewChatTransition) return;
       activeTelegramTurn = null;
       if (replySettleTimer) {
         clearTimeout(replySettleTimer);
@@ -462,6 +588,24 @@
         clearTimeout(replySettleTimer);
         replySettleTimer = null;
       }
+      if (activeTelegramTurn && String(activeTelegramTurn.jobId || '').startsWith('pulse-')) {
+        const gNodes = getAssistantNodes();
+        if (gNodes.length) {
+          const curTxt = extractReplyFromNode(gNodes[gNodes.length - 1]);
+          const nowT = Date.now();
+          if (curTxt && curTxt !== activeTelegramTurn.baselineText) {
+            if (curTxt !== activeTelegramTurn.lastPartial) {
+              activeTelegramTurn.lastPartial = curTxt;
+              activeTelegramTurn.lastPartialAt = nowT;
+              rpc('cmd.pulsePartial', { jobId: activeTelegramTurn.jobId, conversationUrl: url, content: curTxt }).catch(() => {});
+            } else if (nowT - (activeTelegramTurn.lastPartialAt || 0) >= 18000) {
+              // Text stabilized for 2.4s even if a stop/busy attribute lingered on the new Gemini UI
+              forwardSettledReply(url, curTxt);
+              return;
+            }
+          }
+        }
+      }
       return;
     }
 
@@ -497,7 +641,8 @@
 
     // Timestamp-based settle: works immediately on background.js cmd.checkReply nudges
     // even when Chromium throttles setTimeout to 60s on hidden tabs / blanked monitor!
-    if (now - pendingReplySince >= 1200) {
+    const settleMs = (activeTelegramTurn && String(activeTelegramTurn.jobId || '').startsWith('pulse-')) ? 900 : 1200;
+    if (now - pendingReplySince >= settleMs) {
       if (replySettleTimer) {
         clearTimeout(replySettleTimer);
         replySettleTimer = null;
@@ -582,6 +727,146 @@
     return submitEditor(editor);
   }
 
+  async function pulseClickNewChat() {
+    const btn = document.querySelector(
+      '[data-test-id="new-chat-button"], a[href="/app"], button[aria-label*="New chat" i], button[aria-label*="Cuộc trò chuyện mới" i]'
+    );
+    if (btn) {
+      btn.click();
+      for (let i = 0; i < 12; i++) {
+        await new Promise(r => setTimeout(r, 120));
+        if (getAssistantNodes().length === 0) break;
+      }
+      return true;
+    }
+    return false;
+  }
+
+  async function pulseStopGeneration() {
+    let stoppedGen = false;
+    const stopBtn = document.querySelector(
+      'button[aria-label*="Stop" i], button[aria-label*="Dừng" i], .send-button.stop, [data-test-id="stop-button"]'
+    );
+    if (stopBtn && visible(stopBtn)) {
+      stopBtn.click();
+      stoppedGen = true;
+    }
+    activeTelegramTurn = null;
+    return stoppedGen;
+  }
+
+  async function pulseSelectModel(targetMode, targetModel, targetEffort, isNewChat) {
+    if (isNewChat) {
+      pulseLastState = { mode: null, model: null, effort: null };
+    }
+    const wantMode = String(targetMode || 'chat').toLowerCase() === 'task' ? 'task' : 'chat';
+    const wantModel = String(targetModel || '').toLowerCase();
+    const wantEffort = String(targetEffort || '').toLowerCase();
+
+    // 0. Select Chat vs Task mode pill if visible and changed
+    if (pulseLastState.mode !== wantMode) {
+      const modeRe = wantMode === 'task' ? /^task$/i : /^chat$/i;
+      const modeBtn = Array.from(document.querySelectorAll('button, [role="tab"], [role="radio"]'))
+        .find(el => visible(el) && modeRe.test((el.innerText || '').trim()));
+      if (modeBtn) {
+        const alreadyActive =
+          modeBtn.getAttribute('aria-pressed') === 'true' ||
+          modeBtn.getAttribute('aria-selected') === 'true' ||
+          modeBtn.getAttribute('aria-checked') === 'true' ||
+          /\b(selected|active|checked)\b/i.test(modeBtn.className || '');
+        if (!alreadyActive) {
+          modeBtn.click();
+          await new Promise(r => setTimeout(r, 180));
+        }
+        pulseLastState.mode = wantMode;
+      }
+    }
+
+    const modelMatcher = {
+      auto: /\bauto\b/i,
+      helium: /\bhelium\b/i,
+      neon: /\bneon\b/i,
+      carbon: /\bcarbon\b/i
+    }[wantModel];
+
+    const effortMatcher = {
+      low: /\blow\b/i,
+      medium: /\bmedium\b/i,
+      high: /\bhigh\b/i
+    }[wantEffort];
+
+    const findTrigger = () => {
+      const explicit = document.querySelector(
+        '[data-test-id="bard-mode-menu-button"], bard-mode-switcher button, button.input-area-switch'
+      );
+      if (explicit && visible(explicit)) return explicit;
+      return Array.from(document.querySelectorAll('button')).find(b => {
+        if (!visible(b)) return false;
+        const t = (b.innerText || '').trim();
+        return /^(Auto|Helium|Neon|Carbon|Fast|Thinking|Pro)$/i.test(t);
+      }) || null;
+    };
+
+    const trigger = findTrigger();
+    if (!trigger) return false;
+
+    const getMenuItems = () => Array.from(document.querySelectorAll(
+      '[role="menuitem"], [role="menuitemradio"], [role="option"], .mat-mdc-menu-item, button'
+    )).filter(el => visible(el) && el !== trigger);
+
+    // 1. Select Model only if trigger label doesn't already match
+    let modelChanged = false;
+    if (modelMatcher) {
+      const curLabel = (trigger.innerText || '').trim();
+      if (!modelMatcher.test(curLabel)) {
+        trigger.click();
+        await new Promise(r => setTimeout(r, 220));
+        const hit = getMenuItems().find(el =>
+          modelMatcher.test((el.innerText || '').trim()) &&
+          !el.disabled && el.getAttribute('aria-disabled') !== 'true'
+        );
+        if (hit) {
+          hit.click();
+          modelChanged = true;
+          pulseLastState.model = wantModel;
+          await new Promise(r => setTimeout(r, 200));
+        } else {
+          document.body.click();
+          await new Promise(r => setTimeout(r, 100));
+        }
+      } else {
+        pulseLastState.model = wantModel;
+      }
+    }
+
+    // 2. Select Thinking level ONLY when non-Auto and (effort changed OR model changed)
+    if (effortMatcher && wantModel !== 'auto' && (modelChanged || pulseLastState.effort !== wantEffort)) {
+      const trig2 = findTrigger();
+      if (trig2) {
+        trig2.click();
+        await new Promise(r => setTimeout(r, 220));
+        const thinkItem = getMenuItems().find(el => /thinking\s*level/i.test((el.innerText || '').trim()));
+        if (thinkItem) {
+          thinkItem.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true }));
+          thinkItem.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+          thinkItem.click();
+          await new Promise(r => setTimeout(r, 220));
+          const effHit = getMenuItems().find(el => effortMatcher.test((el.innerText || '').trim().split('\n')[0]));
+          if (effHit) {
+            effHit.click();
+            pulseLastState.effort = wantEffort;
+            await new Promise(r => setTimeout(r, 140));
+          } else {
+            document.body.click();
+          }
+        } else {
+          document.body.click();
+        }
+      }
+    }
+    return true;
+  }
+
   function handleRuntimeMessage(message, _sender, sendResponse) {
     if (stopped) return false;
     if (message?.type === 'cmd.injectPrompt') {
@@ -610,6 +895,40 @@
       submitAuditPrompt(message.content)
         .then(ok => sendResponse({ ok }))
         .catch(err => sendResponse({ ok: false, error: String(err?.message || err) }));
+      return true;
+    }
+    if (message?.type === 'cmd.markPulseWorker') {
+      isPulseWorkerTab = Boolean(message.isWorker);
+      try {
+        if (isPulseWorkerTab) window.sessionStorage.setItem('__pulse_worker_tab', '1');
+        else window.sessionStorage.removeItem('__pulse_worker_tab');
+      } catch {}
+      sendResponse({ ok: true, isWorker: isPulseWorkerTab });
+      return true;
+    }
+    if (message?.type === 'cmd.pulseReady') {
+      sendResponse({
+        ok: true,
+        hasEditor: Boolean(findPromptInput()),
+        isWorker: isPulseWorkerTab,
+        busy: Boolean(activeTelegramTurn || isGenerating()),
+        url: location.href
+      });
+      return true;
+    }
+    if (message?.type === 'cmd.pulseStop') {
+      pulseStopGeneration().then(stoppedGen => sendResponse({ ok: true, stopped: stoppedGen })).catch(() => sendResponse({ ok: false }));
+      return true;
+    }
+    if (message?.type === 'cmd.pulseNewChat') {
+      pulseLastState = { mode: null, model: null, effort: null };
+      pulseClickNewChat().then(ok => sendResponse({ ok })).catch(() => sendResponse({ ok: false }));
+      return true;
+    }
+    if (message?.type === 'cmd.pulseSetModel') {
+      pulseSelectModel(message.mode, message.model, message.effort, Boolean(message.isNewChat))
+        .then(ok => sendResponse({ ok }))
+        .catch(() => sendResponse({ ok: false }));
       return true;
     }
     if (message?.type === 'cmd.checkReply') {
