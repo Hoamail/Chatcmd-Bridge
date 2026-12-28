@@ -31,6 +31,7 @@ import { fileURLToPath } from 'node:url';
 import { createCuaClient, CuaError } from './cua.mjs';
 import { createResearchTools, RESEARCH_TOOL_DEFS, RESEARCH_TOOL_ANNOTATIONS } from './research.mjs';
 import { createDevTools, DEVTOOLS_TOOL_DEFS, DEVTOOLS_TOOL_ANNOTATIONS, resolveSafeWorkspacePath, readImageIfSupported } from './devtools.mjs';
+import { createSwarmManager, SWARM_TOOL_DEFS, SWARM_TOOL_ANNOTATIONS } from './swarm.mjs';
 import { createTelegramBridge } from './telegram.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -80,6 +81,13 @@ const KEEP_AWAKE_WHAT = String(process.env.KEEP_AWAKE_WHAT || 'sleep:idle:handle
 const cua = CUA_ENABLED ? createCuaClient({ log: entry => logLine(entry) }) : null;
 const research = createResearchTools({ here: HERE, workspace: WORKSPACE, log: entry => logLine(entry) });
 const devtools = createDevTools({ workspacePath, WORKSPACE, homeDir: os.homedir(), bridgeServerDir: HERE });
+const swarm = createSwarmManager({
+  workspacePath,
+  broadcastAll: msg => broadcastAll(msg),
+  ensureEdgeAwake: ms => ensureEdgeAwake(ms),
+  getSubscriberCount: () => subscribers.size,
+  log: entry => logLine(entry)
+});
 
 function loadOrCreateToken() {
   try {
@@ -692,9 +700,10 @@ function loadState() {
 // not logged.
 function argSummary(name, args) {
   const out = {};
-  for (const key of ['routeKey', 'conversationUrl', 'chatgptConversationUrl', 'verificationId', 'path', 'cwd', 'name', 'timeoutMs', 'provider', 'topic_slug', 'project_id', 'template_slug', 'url', 'jobId', 'pattern']) {
+  for (const key of ['routeKey', 'conversationUrl', 'chatgptConversationUrl', 'verificationId', 'path', 'cwd', 'name', 'timeoutMs', 'provider', 'topic_slug', 'project_id', 'template_slug', 'url', 'jobId', 'pattern', 'swarmId', 'workerId', 'role', 'tag']) {
     if (args?.[key] !== undefined) out[key] = String(args[key]).slice(0, 200);
   }
+  if (name === 'swarm_spawn' && Array.isArray(args?.ownedPaths)) out.ownedPathsCount = args.ownedPaths.length;
   if ((name === 'shell_run' || name === 'proc_start') && typeof args?.command === 'string') out.commandChars = args.command.length;
   if (name === 'fs_edit_patch' && Array.isArray(args?.edits)) out.editsCount = args.edits.length;
   if (name === 'fs_read_batch' && Array.isArray(args?.files)) out.filesCount = args.files.length;
@@ -986,6 +995,7 @@ const TOOLS = [
     }
   },
   ...DEVTOOLS_TOOL_DEFS,
+  ...SWARM_TOOL_DEFS,
   ...RESEARCH_TOOL_DEFS
 ];
 
@@ -1008,6 +1018,7 @@ const TOOL_ANNOTATIONS = {
   git_run: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
   telegram_send: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
   ...DEVTOOLS_TOOL_ANNOTATIONS,
+  ...SWARM_TOOL_ANNOTATIONS,
   ...RESEARCH_TOOL_ANNOTATIONS
 };
 for (const tool of TOOLS) {
@@ -1044,7 +1055,12 @@ const DEV_PROFILE_TOOLS = [
   'proc_list',
   'git_run',
   'session_memory',
-  'code_execute'
+  'code_execute',
+  'swarm_spawn',
+  'swarm_send',
+  'swarm_status',
+  'swarm_board',
+  'swarm_close'
 ];
 const PC_PROFILE_TOOLS = [
   ...DEV_PROFILE_TOOLS,
@@ -1091,7 +1107,7 @@ function instructionsForProfile(profile) {
   return (
     profileNote +
     `You have direct local tools (${toolNames}). ` +
-    'Dev tool best practices: use code_outline to map symbols before reading full files; use code_execute (Code Mode) to chain/parallelize multiple tool calls with mem.* scratchpad in 1 round-trip; use session_memory to keep large intermediate data off chat context; prefer edit_and_check (atomic multi-file patch + verify + rollbackOnFail) or fs_edit_patch over fs_write_text; fs_read_text also renders PNG/JPEG/GIF/WebP images inline up to 5MB; shell_run smart-truncates large outputs (head+tail) to .cache/chatcmd-logs; use proc_start/tail/stop/list for background jobs (>15s), except RAM-heavy jobs (>512MB) which should run via systemd-run --user --scope. ' +
+    'Dev tool best practices: use code_outline to map symbols before reading full files; use code_execute (Code Mode) to chain/parallelize multiple tool calls with mem.* scratchpad in 1 round-trip; use session_memory to keep large intermediate data off chat context; prefer edit_and_check (atomic multi-file patch + verify + rollbackOnFail) or fs_edit_patch over fs_write_text; fs_read_text also renders PNG/JPEG/GIF/WebP images inline up to 5MB; shell_run smart-truncates large outputs (head+tail) to .cache/chatcmd-logs; use proc_start/tail/stop/list for background jobs (>15s), except RAM-heavy jobs (>512MB) which should run via systemd-run --user --scope; for multi-file parallel coding or independent QA review, use swarm_spawn/swarm_send/swarm_status/swarm_board/swarm_close with disjoint ownedPaths. ' +
     'Never claim you lack file/shell access. Call activity_connect first; if status=waiting_for_browser, show "Mã ghép nối: <code>" and retry. ' +
     'After status=connected call verify_connect. Pass the returned routeKey on every subsequent tool call so multi-chat routing stays 100% deterministic. ' +
     'Mode rules: When continuousInteraction.enabled=true (Chat mode), call agent_progress every 5-8 tool calls, wrap up turns within ~90s, and call agent_continuous_wait when done. ' +
@@ -1385,6 +1401,8 @@ async function callTool(session, name, args) {
 
     case 'fs_write_text': {
       const file = workspacePath(args.path);
+      const conv = conversationFor(session);
+      swarm.assertFileWriteAllowed(conv?.url, file);
       await fsp.mkdir(path.dirname(file), { recursive: true });
       await fsp.writeFile(file, String(args.content ?? ''), 'utf8');
       const st = await fsp.stat(file);
@@ -1423,11 +1441,21 @@ async function callTool(session, name, args) {
       return await devtools.call(name, args, {
         scopeKey,
         allowedToolNames,
+        assertWriteAllowed: file => swarm.assertFileWriteAllowed(conv?.url, file),
         dispatchTool: async (toolName, toolArgs) => {
           const forwardArgs = args?.routeKey && !toolArgs?.routeKey ? { ...toolArgs, routeKey: args.routeKey } : toolArgs;
           return await callTool(session, toolName, forwardArgs);
         }
       });
+    }
+
+    case 'swarm_spawn':
+    case 'swarm_send':
+    case 'swarm_status':
+    case 'swarm_board':
+    case 'swarm_close': {
+      const conv = conversationFor(session);
+      return await swarm.call(name, args, { leadConversationUrl: conv?.url || null });
     }
 
     case 'git_run': {
@@ -1674,7 +1702,7 @@ async function handleMcp(req, res, token, slot = null, profile = 'full') {
         result: {
           protocolVersion: typeof requested === 'string' ? requested : PROTOCOL_FALLBACK,
           capabilities: { tools: { listChanged: false }, resources: {} },
-          serverInfo: { name: 'chatcmd-bridge', version: '0.5.0' },
+          serverInfo: { name: 'chatcmd-bridge', version: '0.6.0' },
           instructions: instructionsForProfile(session.profile)
         }
       });
@@ -2180,6 +2208,9 @@ async function handleActivity(req, res, url) {
   if (p === '/api/activity/v1/telegram/reply' && req.method === 'POST') {
     const body = JSON.parse(await readBody(req));
     const jid = String(body?.jobId || '');
+    if (jid.startsWith('swarm-')) {
+      return sendJson(res, 200, swarm.onWorkerReply(jid, body || {}));
+    }
     if (jid.startsWith('pulse-')) {
       const prev = pulseReplies.get(jid) || { createdAt: Date.now() };
       pulseReplies.set(jid, {
@@ -2497,6 +2528,16 @@ async function handleActivity(req, res, url) {
     broadcastAll({ type: 'bridge.reload_extension', at });
     logLine({ event: 'extension.reload_requested', subscribers: count });
     return sendJson(res, 200, { ok: true, subscribers: count, at });
+  }
+
+  if (p === '/api/activity/v1/swarm/event' && req.method === 'POST') {
+    let body;
+    try {
+      body = JSON.parse(await readBody(req));
+    } catch {
+      return sendJson(res, 400, { error: 'invalid json' });
+    }
+    return sendJson(res, 200, swarm.onExtensionEvent(body || {}));
   }
 
   if (p === '/api/activity/v1/pulse/ask' && req.method === 'POST') {

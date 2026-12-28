@@ -597,6 +597,165 @@ async function handleNewAuditTabJob(job) {
   }
 }
 
+async function reportSwarmEvent(payload) {
+  try {
+    await api('/swarm/event', {
+      method: 'POST',
+      body: JSON.stringify(payload)
+    });
+  } catch {}
+}
+
+async function handleSwarmSpawn(job) {
+  if (!job?.jobId || !job?.workerId || !job?.content) return;
+  const provider = job.provider === 'chatgpt' ? 'chatgpt' : 'gemini';
+  const startUrl = provider === 'chatgpt' ? 'https://chatgpt.com/' : 'https://gemini.google.com/app';
+
+  try {
+    const tab = await chrome.tabs.create({ url: startUrl, active: false });
+    if (!tab?.id) {
+      await reportSwarmEvent({ workerId: job.workerId, error: 'tab_create_failed' });
+      return;
+    }
+    await reportSwarmEvent({
+      workerId: job.workerId,
+      tabId: tab.id,
+      stage: 'tab_created',
+      status: 'spawning'
+    });
+
+    await waitForTabComplete(tab.id, 25000);
+    await new Promise(r => setTimeout(r, 1200));
+    try {
+      await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['content.js'] });
+      await new Promise(r => setTimeout(r, 500));
+    } catch {}
+
+    if (provider === 'gemini') {
+      const ready = await waitForPulseEditor(tab.id, 15000);
+      if (!ready) {
+        await reportSwarmEvent({ workerId: job.workerId, tabId: tab.id, error: 'editor_not_ready' });
+        return;
+      }
+      if (job.mode || job.model || job.effort) {
+        await sendTabMessageTimeout(tab.id, {
+          type: 'cmd.pulseSetModel',
+          mode: job.mode || 'task',
+          model: job.model || 'neon',
+          effort: job.effort || 'high',
+          isNewChat: true
+        }, 6000);
+        await new Promise(r => setTimeout(r, 250));
+      }
+    } else {
+      await new Promise(r => setTimeout(r, 1500));
+    }
+
+    let tabInfo = tab;
+    try { tabInfo = await chrome.tabs.get(tab.id); } catch {}
+    const currentUrl = tabInfo?.url || startUrl;
+
+    let injected = false;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const res = await sendTabMessageTimeout(tab.id, {
+        type: 'cmd.injectPrompt',
+        job: {
+          id: job.jobId,
+          conversationId: null,
+          conversationUrl: currentUrl,
+          provider,
+          content: job.content
+        }
+      }, 6000);
+      if (res?.ok) {
+        injected = true;
+        break;
+      }
+      await new Promise(r => setTimeout(r, 500));
+    }
+
+    if (!injected) {
+      await reportSwarmEvent({ workerId: job.workerId, tabId: tab.id, error: 'inject_failed' });
+      return;
+    }
+
+    await reportSwarmEvent({
+      workerId: job.workerId,
+      tabId: tab.id,
+      conversationUrl: currentUrl,
+      status: 'running',
+      stage: 'round_1_running'
+    });
+  } catch (e) {
+    await reportSwarmEvent({ workerId: job.workerId, error: String(e?.message || e).slice(0, 400) });
+    console.warn('[Swarm] handleSwarmSpawn failed:', e);
+  }
+}
+
+async function handleSwarmSend(job) {
+  if (!job?.jobId || !job?.workerId || !job?.content) return;
+  const provider = job.provider === 'chatgpt' ? 'chatgpt' : 'gemini';
+  try {
+    let tab = null;
+    if (typeof job.tabId === 'number') {
+      try { tab = await chrome.tabs.get(job.tabId); } catch {}
+    }
+    if (!tab && job.conversationUrl) {
+      const targetCanonical = cleanConversationUrl(job.conversationUrl);
+      const tabs = await chrome.tabs.query({ url: ['https://chatgpt.com/*', 'https://gemini.google.com/*'] });
+      tab = tabs.find(t => cleanConversationUrl(t.url) === targetCanonical) || null;
+    }
+    if (!tab?.id) {
+      await reportSwarmEvent({ workerId: job.workerId, error: 'worker_tab_not_found' });
+      return;
+    }
+
+    let injected = false;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const res = await sendTabMessageTimeout(tab.id, {
+        type: 'cmd.injectPrompt',
+        job: {
+          id: job.jobId,
+          conversationId: null,
+          conversationUrl: tab.url || job.conversationUrl || '',
+          provider,
+          content: job.content
+        }
+      }, 6000);
+      if (res?.ok) {
+        injected = true;
+        break;
+      }
+      await new Promise(r => setTimeout(r, 500));
+    }
+
+    if (!injected) {
+      await reportSwarmEvent({ workerId: job.workerId, tabId: tab.id, error: 'followup_inject_failed' });
+      return;
+    }
+
+    await reportSwarmEvent({
+      workerId: job.workerId,
+      tabId: tab.id,
+      conversationUrl: tab.url || job.conversationUrl || '',
+      status: 'running',
+      stage: 'followup_running'
+    });
+  } catch (e) {
+    await reportSwarmEvent({ workerId: job.workerId, error: String(e?.message || e).slice(0, 400) });
+    console.warn('[Swarm] handleSwarmSend failed:', e);
+  }
+}
+
+async function handleSwarmClose(msg) {
+  const tabIds = Array.isArray(msg?.tabIds) ? msg.tabIds : [];
+  for (const id of tabIds) {
+    if (typeof id === 'number') {
+      try { await chrome.tabs.remove(id); } catch {}
+    }
+  }
+}
+
 async function dispatchInjectJob(job) {
   if (job?.isAuditJob) {
     await handleNewAuditTabJob(job);
@@ -758,6 +917,18 @@ function connectWebSocket() {
     }
     if (msg?.type === 'gemini.new_audit_tab' && msg.job) {
       handleNewAuditTabJob(msg.job);
+      return;
+    }
+    if (msg?.type === 'swarm.spawn' && msg.job) {
+      handleSwarmSpawn(msg.job);
+      return;
+    }
+    if (msg?.type === 'swarm.send' && msg.job) {
+      handleSwarmSend(msg.job);
+      return;
+    }
+    if (msg?.type === 'swarm.close') {
+      handleSwarmClose(msg);
       return;
     }
     if (msg?.type === 'telegram.inject' && msg.job) {

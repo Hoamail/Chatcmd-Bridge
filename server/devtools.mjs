@@ -804,11 +804,14 @@ export function createDevTools({ workspacePath, WORKSPACE, homeDir = os.homedir(
     };
   }
 
-  async function handleFsEditPatch(args) {
+  async function handleFsEditPatch(args, ctx = {}) {
     const file = workspacePath(args.path);
     const edits = Array.isArray(args.edits) ? args.edits : [];
     if (!edits.length) throw new Error('fs_edit_patch requires at least one edit');
     const dryRun = Boolean(args.dryRun);
+    if (!dryRun && typeof ctx.assertWriteAllowed === 'function') {
+      ctx.assertWriteAllowed(file);
+    }
 
     const original = await fsp.readFile(file, 'utf8');
     const applied = applyEditsToContent(file, original, edits);
@@ -830,7 +833,7 @@ export function createDevTools({ workspacePath, WORKSPACE, homeDir = os.homedir(
     };
   }
 
-  async function handleEditAndCheck(args) {
+  async function handleEditAndCheck(args, ctx = {}) {
     const patches = Array.isArray(args.patches) ? args.patches : [];
     if (!patches.length) throw new Error('edit_and_check requires at least one patch');
     const rollbackOnFail = Boolean(args.rollbackOnFail);
@@ -839,6 +842,9 @@ export function createDevTools({ workspacePath, WORKSPACE, homeDir = os.homedir(
     for (let pIdx = 0; pIdx < patches.length; pIdx++) {
       const p = patches[pIdx] || {};
       const file = workspacePath(p.path);
+      if (typeof ctx.assertWriteAllowed === 'function') {
+        ctx.assertWriteAllowed(file);
+      }
       if (!staged.has(file)) {
         const original = await fsp.readFile(file, 'utf8');
         staged.set(file, { original, current: original, reports: [] });
