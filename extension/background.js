@@ -597,13 +597,114 @@ async function handleNewAuditTabJob(job) {
   }
 }
 
-async function reportSwarmEvent(payload) {
+const SWARM_TABS_KEY = 'swarmTrackedTabs';
+
+function isSpecificSwarmConvUrl(u) {
+  const s = String(u || '');
+  return (
+    /^https:\/\/gemini\.google\.com\/app\/[a-z0-9_-]+/i.test(s) ||
+    /^https:\/\/chatgpt\.com\/c\/[0-9a-f-]+/i.test(s)
+  );
+}
+
+function matchesSwarmProviderHost(url, provider) {
+  const s = String(url || '');
+  return provider === 'chatgpt'
+    ? /^https:\/\/chatgpt\.com\//i.test(s)
+    : /^https:\/\/gemini\.google\.com\//i.test(s);
+}
+
+async function getSwarmTrackedTabs() {
   try {
-    await api('/swarm/event', {
-      method: 'POST',
-      body: JSON.stringify(payload)
-    });
+    const store = chrome.storage?.session || chrome.storage?.local;
+    const data = await store.get(SWARM_TABS_KEY);
+    return (data && typeof data[SWARM_TABS_KEY] === 'object' && data[SWARM_TABS_KEY]) || {};
+  } catch {
+    return {};
+  }
+}
+
+async function trackSwarmTab(tabId, info) {
+  if (typeof tabId !== 'number') return;
+  try {
+    const store = chrome.storage?.session || chrome.storage?.local;
+    const map = await getSwarmTrackedTabs();
+    map[String(tabId)] = { ...info, updatedAt: Date.now() };
+    await store.set({ [SWARM_TABS_KEY]: map });
   } catch {}
+}
+
+async function untrackSwarmTab(tabId) {
+  if (typeof tabId !== 'number') return null;
+  try {
+    const store = chrome.storage?.session || chrome.storage?.local;
+    const map = await getSwarmTrackedTabs();
+    const prev = map[String(tabId)] || null;
+    if (prev) {
+      delete map[String(tabId)];
+      await store.set({ [SWARM_TABS_KEY]: map });
+    }
+    return prev;
+  } catch {
+    return null;
+  }
+}
+
+async function reportSwarmEvent(payload) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      await api('/swarm/event', {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      });
+      return;
+    } catch (e) {
+      if (attempt === 0) await new Promise(r => setTimeout(r, 350));
+      else console.warn('[Swarm] reportSwarmEvent failed:', payload?.workerId, e?.message || e);
+    }
+  }
+}
+
+// Top-level MV3 listeners so URL updates and manual tab closes survive service-worker sleep
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  const candidate = changeInfo?.url || tab?.url;
+  if (!isSpecificSwarmConvUrl(candidate)) return;
+  getSwarmTrackedTabs().then(async map => {
+    const entry = map[String(tabId)];
+    if (!entry || !entry.awaitingConvUrl) return;
+    const canonical = cleanConversationUrl(candidate) || candidate;
+    entry.awaitingConvUrl = false;
+    entry.conversationUrl = canonical;
+    await trackSwarmTab(tabId, entry);
+    await reportSwarmEvent({ workerId: entry.workerId, tabId, conversationUrl: canonical });
+  }).catch(() => {});
+});
+
+chrome.tabs.onRemoved.addListener(tabId => {
+  untrackSwarmTab(tabId).then(async entry => {
+    if (entry?.workerId) {
+      await reportSwarmEvent({ workerId: entry.workerId, tabId, error: 'worker_tab_closed' });
+    }
+  }).catch(() => {});
+});
+
+async function ensureSwarmContentScript(tabId) {
+  const ping = await sendTabMessageTimeout(tabId, { type: 'cmd.pulseReady' }, 1200);
+  if (ping?.ok) return ping;
+  try {
+    await chrome.scripting.executeScript({ target: { tabId }, files: ['content.js'] });
+    await new Promise(r => setTimeout(r, 450));
+  } catch {}
+  return await sendTabMessageTimeout(tabId, { type: 'cmd.pulseReady' }, 1500);
+}
+
+async function injectSwarmPromptWithRetry(tabId, jobPayload) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const res = await sendTabMessageTimeout(tabId, { type: 'cmd.injectPrompt', job: jobPayload }, 6000);
+    if (res?.ok) return true;
+    await new Promise(r => setTimeout(r, 500));
+  }
+  return false;
 }
 
 async function handleSwarmSpawn(job) {
@@ -617,6 +718,7 @@ async function handleSwarmSpawn(job) {
       await reportSwarmEvent({ workerId: job.workerId, error: 'tab_create_failed' });
       return;
     }
+    await trackSwarmTab(tab.id, { workerId: job.workerId, provider, awaitingConvUrl: true, conversationUrl: startUrl });
     await reportSwarmEvent({
       workerId: job.workerId,
       tabId: tab.id,
@@ -625,60 +727,49 @@ async function handleSwarmSpawn(job) {
     });
 
     await waitForTabComplete(tab.id, 25000);
-    await new Promise(r => setTimeout(r, 1200));
-    try {
-      await chrome.scripting.executeScript({ target: { tabId: tab.id }, files: ['content.js'] });
-      await new Promise(r => setTimeout(r, 500));
-    } catch {}
+    await new Promise(r => setTimeout(r, 1000));
+    await ensureSwarmContentScript(tab.id);
 
-    if (provider === 'gemini') {
-      const ready = await waitForPulseEditor(tab.id, 15000);
-      if (!ready) {
-        await reportSwarmEvent({ workerId: job.workerId, tabId: tab.id, error: 'editor_not_ready' });
-        return;
-      }
-      if (job.mode || job.model || job.effort) {
-        await sendTabMessageTimeout(tab.id, {
-          type: 'cmd.pulseSetModel',
-          mode: job.mode || 'task',
-          model: job.model || 'neon',
-          effort: job.effort || 'high',
-          isNewChat: true
-        }, 6000);
-        await new Promise(r => setTimeout(r, 250));
-      }
-    } else {
-      await new Promise(r => setTimeout(r, 1500));
+    const ready = await waitForPulseEditor(tab.id, provider === 'gemini' ? 15000 : 12000);
+    if (!ready) {
+      await reportSwarmEvent({ workerId: job.workerId, tabId: tab.id, error: 'editor_not_ready' });
+      return;
+    }
+
+    if (provider === 'gemini' && (job.mode || job.model || job.effort)) {
+      await sendTabMessageTimeout(tab.id, {
+        type: 'cmd.pulseSetModel',
+        mode: job.mode || 'task',
+        model: job.model || 'neon',
+        effort: job.effort || 'high',
+        isNewChat: true
+      }, 6000);
+      await new Promise(r => setTimeout(r, 250));
     }
 
     let tabInfo = tab;
     try { tabInfo = await chrome.tabs.get(tab.id); } catch {}
-    const currentUrl = tabInfo?.url || startUrl;
+    const currentUrl = cleanConversationUrl(tabInfo?.url) || tabInfo?.url || startUrl;
 
-    let injected = false;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const res = await sendTabMessageTimeout(tab.id, {
-        type: 'cmd.injectPrompt',
-        job: {
-          id: job.jobId,
-          conversationId: null,
-          conversationUrl: currentUrl,
-          provider,
-          content: job.content
-        }
-      }, 6000);
-      if (res?.ok) {
-        injected = true;
-        break;
-      }
-      await new Promise(r => setTimeout(r, 500));
-    }
+    const injected = await injectSwarmPromptWithRetry(tab.id, {
+      id: job.jobId,
+      conversationId: null,
+      conversationUrl: currentUrl,
+      provider,
+      content: job.content
+    });
 
     if (!injected) {
       await reportSwarmEvent({ workerId: job.workerId, tabId: tab.id, error: 'inject_failed' });
       return;
     }
 
+    await trackSwarmTab(tab.id, {
+      workerId: job.workerId,
+      provider,
+      awaitingConvUrl: !isSpecificSwarmConvUrl(currentUrl),
+      conversationUrl: currentUrl
+    });
     await reportSwarmEvent({
       workerId: job.workerId,
       tabId: tab.id,
@@ -696,12 +787,17 @@ async function handleSwarmSend(job) {
   if (!job?.jobId || !job?.workerId || !job?.content) return;
   const provider = job.provider === 'chatgpt' ? 'chatgpt' : 'gemini';
   try {
+    const targetCanonical = cleanConversationUrl(job.conversationUrl);
     let tab = null;
     if (typeof job.tabId === 'number') {
-      try { tab = await chrome.tabs.get(job.tabId); } catch {}
+      try {
+        const candidate = await chrome.tabs.get(job.tabId);
+        const hostOk = matchesSwarmProviderHost(candidate?.url, provider);
+        const convOk = !isSpecificSwarmConvUrl(targetCanonical) || cleanConversationUrl(candidate?.url) === targetCanonical;
+        if (candidate?.id && hostOk && convOk) tab = candidate;
+      } catch {}
     }
-    if (!tab && job.conversationUrl) {
-      const targetCanonical = cleanConversationUrl(job.conversationUrl);
+    if (!tab && isSpecificSwarmConvUrl(targetCanonical)) {
       const tabs = await chrome.tabs.query({ url: ['https://chatgpt.com/*', 'https://gemini.google.com/*'] });
       tab = tabs.find(t => cleanConversationUrl(t.url) === targetCanonical) || null;
     }
@@ -710,24 +806,39 @@ async function handleSwarmSend(job) {
       return;
     }
 
-    let injected = false;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const res = await sendTabMessageTimeout(tab.id, {
-        type: 'cmd.injectPrompt',
-        job: {
-          id: job.jobId,
-          conversationId: null,
-          conversationUrl: tab.url || job.conversationUrl || '',
-          provider,
-          content: job.content
-        }
-      }, 6000);
-      if (res?.ok) {
-        injected = true;
-        break;
-      }
-      await new Promise(r => setTimeout(r, 500));
+    if (tab.discarded) {
+      try {
+        await chrome.tabs.reload(tab.id);
+        await waitForTabComplete(tab.id, 15000);
+      } catch {}
     }
+
+    // Treat transient busy as waitable (up to 15s) rather than immediate terminal error
+    let ping = await ensureSwarmContentScript(tab.id);
+    const busyDeadline = Date.now() + 15000;
+    while (ping?.busy && Date.now() < busyDeadline) {
+      await new Promise(r => setTimeout(r, 1000));
+      ping = await sendTabMessageTimeout(tab.id, { type: 'cmd.pulseReady' }, 1200);
+    }
+    if (ping?.busy) {
+      await reportSwarmEvent({ workerId: job.workerId, tabId: tab.id, error: 'worker_tab_busy' });
+      return;
+    }
+
+    const ready = await waitForPulseEditor(tab.id, 10000);
+    if (!ready) {
+      await reportSwarmEvent({ workerId: job.workerId, tabId: tab.id, error: 'followup_editor_not_ready' });
+      return;
+    }
+
+    const activeUrl = cleanConversationUrl(tab.url) || tab.url || job.conversationUrl || '';
+    const injected = await injectSwarmPromptWithRetry(tab.id, {
+      id: job.jobId,
+      conversationId: null,
+      conversationUrl: activeUrl,
+      provider,
+      content: job.content
+    });
 
     if (!injected) {
       await reportSwarmEvent({ workerId: job.workerId, tabId: tab.id, error: 'followup_inject_failed' });
@@ -737,7 +848,7 @@ async function handleSwarmSend(job) {
     await reportSwarmEvent({
       workerId: job.workerId,
       tabId: tab.id,
-      conversationUrl: tab.url || job.conversationUrl || '',
+      conversationUrl: activeUrl,
       status: 'running',
       stage: 'followup_running'
     });
@@ -751,6 +862,7 @@ async function handleSwarmClose(msg) {
   const tabIds = Array.isArray(msg?.tabIds) ? msg.tabIds : [];
   for (const id of tabIds) {
     if (typeof id === 'number') {
+      await untrackSwarmTab(id);
       try { await chrome.tabs.remove(id); } catch {}
     }
   }

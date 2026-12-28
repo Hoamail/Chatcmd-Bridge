@@ -448,9 +448,12 @@
 
   async function injectPromptIntoPage(job) {
     if (stopped || !job?.id || typeof job.content !== 'string') return false;
-    const isPulseJob = String(job.id || '').startsWith('pulse-');
-    const currentUrl = conversationUrl() || (isPulseJob ? normalizeUrl(location.href) : null);
-    if (!isPulseJob && (!currentUrl || normalizeUrl(currentUrl) !== normalizeUrl(job.conversationUrl))) {
+    const jid = String(job.id || '');
+    const isPulseJob = jid.startsWith('pulse-');
+    const isSwarmJob = jid.startsWith('swarm-');
+    const isManagedJob = isPulseJob || isSwarmJob;
+    const currentUrl = conversationUrl() || (isManagedJob ? normalizeUrl(location.href) : null);
+    if (!isManagedJob && (!currentUrl || normalizeUrl(currentUrl) !== normalizeUrl(job.conversationUrl))) {
       return false;
     }
     if (handledJobIds.has(job.id)) return true;
@@ -482,13 +485,21 @@
       jobId: job.id,
       conversationId: job.conversationId || null,
       startedAt: Date.now(),
+      originWasRoot: !conversationUrl(),
       baselineCount: baselineNodes.length,
       baselineText: baselineReply
     };
 
     let textToInject = job.content;
     if (
-      !isPulseJob &&
+      isSwarmJob &&
+      PROVIDER === 'gemini' &&
+      textToInject.trim() &&
+      !/@chatcmd\b/i.test(textToInject)
+    ) {
+      textToInject = `@Chatcmd\n${textToInject}`;
+    } else if (
+      !isManagedJob &&
       PROVIDER === 'gemini' &&
       textToInject.trim() &&
       !textToInject.trim().startsWith('/') &&
@@ -533,13 +544,18 @@
   function syncUrlBaseline() {
     const currentUrl = conversationUrl();
     if (currentUrl !== lastKnownUrl) {
-      const isPulseNewChatTransition = Boolean(
+      const turnJid = String(activeTelegramTurn?.jobId || '');
+      const isManagedNewChatTransition = Boolean(
         activeTelegramTurn &&
-        String(activeTelegramTurn.jobId || '').startsWith('pulse-') &&
-        (!lastKnownUrl || /\/app\/?$/.test(lastKnownUrl) || (Date.now() - (activeTelegramTurn.startedAt || 0) < 20000))
+        (turnJid.startsWith('pulse-') || turnJid.startsWith('swarm-')) &&
+        activeTelegramTurn.originWasRoot &&
+        Boolean(currentUrl)
       );
       lastKnownUrl = currentUrl;
-      if (isPulseNewChatTransition) return;
+      if (isManagedNewChatTransition) {
+        activeTelegramTurn.originWasRoot = false;
+        return;
+      }
       activeTelegramTurn = null;
       if (replySettleTimer) {
         clearTimeout(replySettleTimer);
@@ -588,7 +604,8 @@
         clearTimeout(replySettleTimer);
         replySettleTimer = null;
       }
-      if (activeTelegramTurn && String(activeTelegramTurn.jobId || '').startsWith('pulse-')) {
+      const activeJid = String(activeTelegramTurn?.jobId || '');
+      if (activeTelegramTurn && (activeJid.startsWith('pulse-') || activeJid.startsWith('swarm-'))) {
         const gNodes = getAssistantNodes();
         if (gNodes.length) {
           const curTxt = extractReplyFromNode(gNodes[gNodes.length - 1]);
@@ -597,9 +614,11 @@
             if (curTxt !== activeTelegramTurn.lastPartial) {
               activeTelegramTurn.lastPartial = curTxt;
               activeTelegramTurn.lastPartialAt = nowT;
-              rpc('cmd.pulsePartial', { jobId: activeTelegramTurn.jobId, conversationUrl: url, content: curTxt }).catch(() => {});
+              if (activeJid.startsWith('pulse-')) {
+                rpc('cmd.pulsePartial', { jobId: activeTelegramTurn.jobId, conversationUrl: url, content: curTxt }).catch(() => {});
+              }
             } else if (nowT - (activeTelegramTurn.lastPartialAt || 0) >= 18000) {
-              // Text stabilized for 2.4s even if a stop/busy attribute lingered on the new Gemini UI
+              // Text stabilized for 18s even if a stop/busy attribute lingered on the UI
               forwardSettledReply(url, curTxt);
               return;
             }

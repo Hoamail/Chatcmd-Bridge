@@ -4,6 +4,7 @@
 // Zero external dependencies. Node >= 20.
 
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 
 const MAX_SWARMS = 20;
@@ -12,9 +13,37 @@ const DEFAULT_MAX_ROUNDS = 3;
 const MAX_BOARD_POSTS = 100;
 const MAX_BOARD_POST_CHARS = 24000;
 const MAX_REPLY_CHARS = 32000;
+const LOCK_IDLE_TTL_MS = 30 * 60 * 1000;
 
 function normAbs(p) {
-  return path.resolve(String(p || '')).replace(/\/+$/, '') || '/';
+  const abs = path.resolve(String(p || ''));
+  const missing = [];
+  let cur = abs;
+  while (true) {
+    try {
+      const real = fs.realpathSync(cur);
+      const joined = missing.length ? path.join(real, ...missing.reverse()) : real;
+      return joined.replace(/[\\/]+$/, '') || path.parse(joined).root || '/';
+    } catch {
+      const parent = path.dirname(cur);
+      if (parent === cur) {
+        return abs.replace(/[\\/]+$/, '') || path.parse(abs).root || '/';
+      }
+      missing.push(path.basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+function normUrl(u) {
+  const s = String(u || '').trim();
+  if (!s) return '';
+  try {
+    const parsed = new URL(s);
+    return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '').toLowerCase();
+  } catch {
+    return s.replace(/[?#].*$/, '').replace(/\/+$/, '').toLowerCase();
+  }
 }
 
 function isSameOrInside(candidate, root) {
@@ -126,7 +155,13 @@ export function createSwarmManager({ workspacePath, broadcastAll, ensureEdgeAwak
   function notifyWaiters() {
     for (let i = waiters.length - 1; i >= 0; i--) {
       const w = waiters[i];
-      if (w.matchFn()) {
+      let matched = false;
+      try {
+        matched = Boolean(w.matchFn());
+      } catch {
+        matched = true;
+      }
+      if (matched) {
         clearTimeout(w.timer);
         waiters.splice(i, 1);
         w.resolve(true);
@@ -136,11 +171,21 @@ export function createSwarmManager({ workspacePath, broadcastAll, ensureEdgeAwak
 
   function pruneOldSwarms() {
     if (swarms.size <= MAX_SWARMS) return;
-    const ordered = [...swarms.values()].sort((a, b) => a.createdAt - b.createdAt);
-    for (const s of ordered.slice(0, swarms.size - MAX_SWARMS)) {
+    const isSwarmActive = s => [...s.workerIds].some(id => {
+      const w = workers.get(id);
+      return w && (w.status === 'spawning' || w.status === 'running' || isLockActive(w));
+    });
+    const prunable = [...swarms.values()]
+      .filter(s => !isSwarmActive(s))
+      .sort((a, b) => a.createdAt - b.createdAt);
+    let pruned = false;
+    for (const s of prunable) {
+      if (swarms.size <= MAX_SWARMS) break;
       for (const wid of s.workerIds) workers.delete(wid);
       swarms.delete(s.swarmId);
+      pruned = true;
     }
+    if (pruned) notifyWaiters();
   }
 
   function resolveOwnedPaths(rawPaths) {
@@ -153,10 +198,18 @@ export function createSwarmManager({ workspacePath, broadcastAll, ensureEdgeAwak
     return out;
   }
 
-  function checkOverlapWithActiveWorkers(swarmId, candidatePaths) {
+  function isLockActive(w) {
+    if (!w || !w.ownedPaths.length) return false;
+    if (w.status === 'closed' || w.status === 'error') return false;
+    if (Date.now() - (w.updatedAt || w.createdAt || 0) > LOCK_IDLE_TTL_MS) return false;
+    return true;
+  }
+
+  function checkOverlapWithActiveWorkers(candidatePaths, excludeWorkerId = null) {
     if (!candidatePaths.length) return null;
     for (const w of workers.values()) {
-      if (w.status === 'closed' || !w.ownedPaths.length) continue;
+      if (excludeWorkerId && w.workerId === excludeWorkerId) continue;
+      if (!isLockActive(w)) continue;
       for (const p of candidatePaths) {
         for (const existing of w.ownedPaths) {
           if (isSameOrInside(p, existing) || isSameOrInside(existing, p)) {
@@ -170,16 +223,16 @@ export function createSwarmManager({ workspacePath, broadcastAll, ensureEdgeAwak
 
   function assertFileWriteAllowed(callerConversationUrl, absFilePath) {
     const target = normAbs(absFilePath);
-    const callerUrl = String(callerConversationUrl || '').trim();
+    const callerUrl = normUrl(callerConversationUrl);
     for (const w of workers.values()) {
-      if (w.status === 'closed' || !w.ownedPaths.length) continue;
+      if (!isLockActive(w)) continue;
       const matched = w.ownedPaths.some(owned => isSameOrInside(target, owned));
       if (!matched) continue;
-      // Allow the owning worker itself (matched by its conversationUrl)
-      if (callerUrl && w.conversationUrl && callerUrl === w.conversationUrl) continue;
+      // Allow the owning worker itself (matched by normalized conversationUrl)
+      if (callerUrl && w.conversationUrl && callerUrl === normUrl(w.conversationUrl)) continue;
       // Allow Lead tab only if worker is no longer actively running/spawning
       const swarm = swarms.get(w.swarmId);
-      if (callerUrl && swarm?.leadUrl && callerUrl === swarm.leadUrl && w.status !== 'running' && w.status !== 'spawning') {
+      if (callerUrl && swarm?.leadUrl && callerUrl === normUrl(swarm.leadUrl) && w.status !== 'running' && w.status !== 'spawning') {
         continue;
       }
       throw new Error(
@@ -190,10 +243,11 @@ export function createSwarmManager({ workspacePath, broadcastAll, ensureEdgeAwak
 
   function buildWorkerPrompt(worker, rawPrompt) {
     const scopeLine = worker.ownedPaths.length
-      ? `Owned write paths (ONLY modify files inside these paths): ${worker.ownedPaths.join(', ')}`
+      ? `Owned write paths (ONLY modify files inside these paths using fs_edit_patch/edit_and_check/fs_write_text, never shell redirection): ${worker.ownedPaths.join(', ')}`
       : `Owned write paths: READ-ONLY / advisory unless explicitly coordinated via swarm_board.`;
+    const prefix = worker.provider === 'gemini' ? '@Chatcmd\n' : '';
     return (
-      `[SWARM CONTEXT]\n` +
+      `${prefix}[SWARM CONTEXT]\n` +
       `Swarm ID: ${worker.swarmId} | Worker ID: ${worker.workerId} | Role: ${worker.role} | Round: 1/${worker.maxRounds}\n` +
       `${scopeLine}\n` +
       `Coordination: Use @Chatcmd tools normally. Read/post shared contracts or verdicts via swarm_board(swarmId="${worker.swarmId}"). Keep your final response concise and actionable with exact file paths and verification results.\n` +
@@ -246,7 +300,8 @@ export function createSwarmManager({ workspacePath, broadcastAll, ensureEdgeAwak
         createdAt: Date.now(),
         leadUrl: ctx.leadConversationUrl || null,
         workerIds: new Set(),
-        board: []
+        board: [],
+        nextPostId: 1
       };
       swarms.set(swarmId, swarm);
       pruneOldSwarms();
@@ -263,14 +318,12 @@ export function createSwarmManager({ workspacePath, broadcastAll, ensureEdgeAwak
     }
 
     const ownedPaths = resolveOwnedPaths(args.ownedPaths);
-    const overlap = checkOverlapWithActiveWorkers(swarmId, ownedPaths);
+    const overlap = checkOverlapWithActiveWorkers(ownedPaths);
     if (overlap) {
       throw new Error(
         `ownedPaths conflict: "${overlap.conflictPath}" overlaps with active worker ${overlap.ownerWorkerId} (${overlap.ownerRole})`
       );
     }
-
-    await ensureExtensionReady();
 
     const workerId = `w_${Date.now().toString(36)}_${crypto.randomBytes(2).toString('hex')}`;
     const provider = args.provider === 'chatgpt' ? 'chatgpt' : 'gemini';
@@ -279,6 +332,7 @@ export function createSwarmManager({ workspacePath, broadcastAll, ensureEdgeAwak
     const effort = ['low', 'medium', 'high'].includes(args.effort) ? args.effort : 'high';
     const maxRounds = Math.min(Math.max(Number(args.maxRounds) || DEFAULT_MAX_ROUNDS, 1), 5);
 
+    // Reserve worker slot & locks synchronously BEFORE awaiting ensureExtensionReady (prevents TOCTOU race)
     const worker = {
       workerId,
       swarmId,
@@ -302,6 +356,14 @@ export function createSwarmManager({ workspacePath, broadcastAll, ensureEdgeAwak
     };
     workers.set(workerId, worker);
     swarm.workerIds.add(workerId);
+
+    try {
+      await ensureExtensionReady();
+    } catch (err) {
+      workers.delete(workerId);
+      swarm.workerIds.delete(workerId);
+      throw err;
+    }
 
     const jobId = `swarm-${workerId}-r1`;
     const fullPrompt = buildWorkerPrompt(worker, prompt);
@@ -345,17 +407,46 @@ export function createSwarmManager({ workspacePath, broadcastAll, ensureEdgeAwak
     const worker = workers.get(workerId);
     if (!worker) throw new Error(`unknown workerId: ${workerId}`);
     if (worker.status === 'closed') throw new Error(`worker ${workerId} is closed`);
+    if (worker.status === 'spawning' || worker.status === 'running') {
+      throw new Error(`worker ${workerId} is currently ${worker.status}; wait for completion via swarm_status before sending follow-up`);
+    }
     if (worker.round >= worker.maxRounds) {
       throw new Error(`worker ${workerId} reached maxRounds (${worker.maxRounds}); review output or spawn a fresh worker`);
     }
+    // Re-check ownedPaths overlap if worker lock previously expired or errored
+    if (worker.ownedPaths.length && !isLockActive(worker)) {
+      const overlap = checkOverlapWithActiveWorkers(worker.ownedPaths, worker.workerId);
+      if (overlap) {
+        throw new Error(
+          `ownedPaths conflict on reactivate: "${overlap.conflictPath}" is now owned by ${overlap.ownerWorkerId} (${overlap.ownerRole})`
+        );
+      }
+    }
 
-    await ensureExtensionReady();
-
+    // Reserve next round synchronously BEFORE awaiting ensureExtensionReady
+    const prevState = {
+      round: worker.round,
+      status: worker.status,
+      stage: worker.stage,
+      error: worker.error,
+      updatedAt: worker.updatedAt
+    };
     worker.round += 1;
     worker.status = 'running';
     worker.stage = `round_${worker.round}_dispatched`;
     worker.error = null;
     worker.updatedAt = Date.now();
+
+    try {
+      await ensureExtensionReady();
+    } catch (err) {
+      Object.assign(worker, prevState);
+      throw err;
+    }
+
+    if (worker.status === 'closed') {
+      throw new Error(`worker ${workerId} was closed while preparing follow-up`);
+    }
 
     const jobId = `swarm-${workerId}-r${worker.round}`;
     const prefixed = `[SWARM ROUND ${worker.round}/${worker.maxRounds} | Swarm ${worker.swarmId} | Worker ${workerId}]\n\n${message}`;
@@ -459,7 +550,7 @@ export function createSwarmManager({ workspacePath, broadcastAll, ensureEdgeAwak
     let swarm = swarms.get(swarmId);
     if (!swarm) {
       if (action === 'read') return { swarmId, count: 0, posts: [] };
-      swarm = { swarmId, createdAt: Date.now(), leadUrl: null, workerIds: new Set(), board: [] };
+      swarm = { swarmId, createdAt: Date.now(), leadUrl: null, workerIds: new Set(), board: [], nextPostId: 1 };
       swarms.set(swarmId, swarm);
       pruneOldSwarms();
     }
@@ -468,7 +559,7 @@ export function createSwarmManager({ workspacePath, broadcastAll, ensureEdgeAwak
       const content = String(args.content || '').trim();
       if (!content) throw new Error('swarm_board post requires content');
       const post = {
-        id: swarm.board.length + 1,
+        id: swarm.nextPostId++,
         at: new Date().toISOString(),
         author: String(args.author || 'anonymous').slice(0, 80),
         tag: args.tag ? String(args.tag).slice(0, 60) : null,
@@ -544,9 +635,10 @@ export function createSwarmManager({ workspacePath, broadcastAll, ensureEdgeAwak
     const workerId = String(body.workerId || '').trim();
     const w = workers.get(workerId);
     if (!w) return { ok: false, error: 'unknown_worker' };
+    if (w.status === 'closed') return { ok: false, error: 'worker_closed' };
     if (typeof body.tabId === 'number') w.tabId = body.tabId;
-    if (body.conversationUrl) w.conversationUrl = String(body.conversationUrl);
-    if (body.stage) w.stage = String(body.stage);
+    if (body.conversationUrl) w.conversationUrl = String(body.conversationUrl).slice(0, 500);
+    if (body.stage) w.stage = String(body.stage).slice(0, 120);
     if (body.status && ['spawning', 'running', 'done', 'error', 'closed'].includes(body.status)) {
       w.status = body.status;
     }
@@ -567,17 +659,31 @@ export function createSwarmManager({ workspacePath, broadcastAll, ensureEdgeAwak
     const round = Number(m[2]);
     const w = workers.get(workerId);
     if (!w) return { ok: false, error: 'unknown_worker' };
+    if (w.status === 'closed') return { ok: false, error: 'worker_closed' };
+    if (round < w.round) return { ok: false, error: 'stale_round', currentRound: w.round };
+    if (round > w.round) return { ok: false, error: 'future_round', currentRound: w.round };
 
     const content = String(body?.content || '').trim().slice(0, MAX_REPLY_CHARS);
-    if (body?.conversationUrl) w.conversationUrl = String(body.conversationUrl);
+    if (body?.conversationUrl) w.conversationUrl = String(body.conversationUrl).slice(0, 500);
     w.latestReply = content;
     w.status = 'done';
     w.stage = `round_${round}_done`;
     w.updatedAt = Date.now();
-    w.history.push({ round, at: new Date().toISOString(), replyChars: content.length });
+    const existingIdx = w.history.findIndex(h => h.round === round);
+    const entry = { round, at: new Date().toISOString(), replyChars: content.length };
+    if (existingIdx !== -1) w.history[existingIdx] = entry;
+    else w.history.push(entry);
     notifyWaiters();
     log({ event: 'swarm.reply', swarmId: w.swarmId, workerId, round, chars: content.length });
     return { ok: true, swarm: true, workerId, round };
+  }
+
+  function shutdown() {
+    while (waiters.length) {
+      const w = waiters.pop();
+      clearTimeout(w.timer);
+      w.resolve(false);
+    }
   }
 
   const handlers = {
@@ -593,6 +699,7 @@ export function createSwarmManager({ workspacePath, broadcastAll, ensureEdgeAwak
     call: (name, args, ctx) => handlers[name](args, ctx),
     assertFileWriteAllowed,
     onExtensionEvent,
-    onWorkerReply
+    onWorkerReply,
+    shutdown
   };
 }

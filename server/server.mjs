@@ -1443,7 +1443,8 @@ async function callTool(session, name, args) {
         allowedToolNames,
         assertWriteAllowed: file => swarm.assertFileWriteAllowed(conv?.url, file),
         dispatchTool: async (toolName, toolArgs) => {
-          const forwardArgs = args?.routeKey && !toolArgs?.routeKey ? { ...toolArgs, routeKey: args.routeKey } : toolArgs;
+          const safeToolArgs = toolArgs && typeof toolArgs === 'object' ? toolArgs : {};
+          const forwardArgs = args?.routeKey ? { ...safeToolArgs, routeKey: args.routeKey } : safeToolArgs;
           return await callTool(session, toolName, forwardArgs);
         }
       });
@@ -1702,7 +1703,7 @@ async function handleMcp(req, res, token, slot = null, profile = 'full') {
         result: {
           protocolVersion: typeof requested === 'string' ? requested : PROTOCOL_FALLBACK,
           capabilities: { tools: { listChanged: false }, resources: {} },
-          serverInfo: { name: 'chatcmd-bridge', version: '0.6.0' },
+          serverInfo: { name: 'chatcmd-bridge', version: '0.6.1' },
           instructions: instructionsForProfile(session.profile)
         }
       });
@@ -2206,10 +2207,18 @@ async function handleActivity(req, res, url) {
   }
 
   if (p === '/api/activity/v1/telegram/reply' && req.method === 'POST') {
-    const body = JSON.parse(await readBody(req));
-    const jid = String(body?.jobId || '');
+    let body;
+    try {
+      body = JSON.parse(await readBody(req));
+    } catch {
+      return sendJson(res, 400, { error: 'invalid json' });
+    }
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return sendJson(res, 400, { error: 'json object required' });
+    }
+    const jid = String(body.jobId || '');
     if (jid.startsWith('swarm-')) {
-      return sendJson(res, 200, swarm.onWorkerReply(jid, body || {}));
+      return sendJson(res, 200, swarm.onWorkerReply(jid, body));
     }
     if (jid.startsWith('pulse-')) {
       const prev = pulseReplies.get(jid) || { createdAt: Date.now() };
@@ -2537,7 +2546,10 @@ async function handleActivity(req, res, url) {
     } catch {
       return sendJson(res, 400, { error: 'invalid json' });
     }
-    return sendJson(res, 200, swarm.onExtensionEvent(body || {}));
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return sendJson(res, 400, { error: 'json object required' });
+    }
+    return sendJson(res, 200, swarm.onExtensionEvent(body));
   }
 
   if (p === '/api/activity/v1/pulse/ask' && req.method === 'POST') {
@@ -3377,6 +3389,7 @@ function shutdown(signal) {
     saveTimer = null;
   }
   devtools.stopAll();
+  swarm.shutdown();
   stopKeepAwake();
   telegram.stop();
   flushState();
