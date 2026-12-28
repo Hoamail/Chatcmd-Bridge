@@ -681,6 +681,7 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
 });
 
 chrome.tabs.onRemoved.addListener(tabId => {
+  activeReplyWatchTabs.delete(tabId);
   untrackSwarmTab(tabId).then(async entry => {
     if (entry?.workerId) {
       await reportSwarmEvent({ workerId: entry.workerId, tabId, error: 'worker_tab_closed' });
@@ -764,6 +765,7 @@ async function handleSwarmSpawn(job) {
       return;
     }
 
+    activeReplyWatchTabs.set(tab.id, Date.now() + 60 * 60 * 1000);
     await trackSwarmTab(tab.id, {
       workerId: job.workerId,
       provider,
@@ -845,6 +847,7 @@ async function handleSwarmSend(job) {
       return;
     }
 
+    activeReplyWatchTabs.set(tab.id, Date.now() + 60 * 60 * 1000);
     await reportSwarmEvent({
       workerId: job.workerId,
       tabId: tab.id,
@@ -862,6 +865,7 @@ async function handleSwarmClose(msg) {
   const tabIds = Array.isArray(msg?.tabIds) ? msg.tabIds : [];
   for (const id of tabIds) {
     if (typeof id === 'number') {
+      activeReplyWatchTabs.delete(id);
       await untrackSwarmTab(id);
       try { await chrome.tabs.remove(id); } catch {}
     }

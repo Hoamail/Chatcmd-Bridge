@@ -479,13 +479,14 @@
 
     const baselineNodes = getAssistantNodes();
     const baselineReply = baselineNodes.length ? extractReplyFromNode(baselineNodes[baselineNodes.length - 1]) : '';
-    lastKnownUrl = currentUrl;
+    const canonicalConvUrl = conversationUrl();
+    lastKnownUrl = canonicalConvUrl;
     lastForwardedReply = baselineReply;
     activeTelegramTurn = {
       jobId: job.id,
       conversationId: job.conversationId || null,
       startedAt: Date.now(),
-      originWasRoot: !conversationUrl(),
+      originWasRoot: !canonicalConvUrl,
       baselineCount: baselineNodes.length,
       baselineText: baselineReply
     };
@@ -548,12 +549,11 @@
       const isManagedNewChatTransition = Boolean(
         activeTelegramTurn &&
         (turnJid.startsWith('pulse-') || turnJid.startsWith('swarm-')) &&
-        activeTelegramTurn.originWasRoot &&
-        Boolean(currentUrl)
+        activeTelegramTurn.originWasRoot
       );
       lastKnownUrl = currentUrl;
       if (isManagedNewChatTransition) {
-        activeTelegramTurn.originWasRoot = false;
+        if (currentUrl) activeTelegramTurn.originWasRoot = false;
         return;
       }
       activeTelegramTurn = null;

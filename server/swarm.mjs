@@ -221,14 +221,17 @@ export function createSwarmManager({ workspacePath, broadcastAll, ensureEdgeAwak
     return null;
   }
 
-  function assertFileWriteAllowed(callerConversationUrl, absFilePath) {
+  function assertFileWriteAllowed(callerConversationUrl, absFilePath, callerRouteKey = null) {
     const target = normAbs(absFilePath);
     const callerUrl = normUrl(callerConversationUrl);
+    const callerKey = String(callerRouteKey || '').trim();
     for (const w of workers.values()) {
       if (!isLockActive(w)) continue;
       const matched = w.ownedPaths.some(owned => isSameOrInside(target, owned));
       if (!matched) continue;
-      // Allow the owning worker itself (matched by normalized conversationUrl)
+      // Allow the owning worker itself via deterministic routeKey=workerId (immune to pinned tabs!)
+      if (callerKey && callerKey === w.workerId) continue;
+      // Allow the owning worker itself via normalized conversationUrl
       if (callerUrl && w.conversationUrl && callerUrl === normUrl(w.conversationUrl)) continue;
       // Allow Lead tab only if worker is no longer actively running/spawning
       const swarm = swarms.get(w.swarmId);
@@ -250,7 +253,7 @@ export function createSwarmManager({ workspacePath, broadcastAll, ensureEdgeAwak
       `${prefix}[SWARM CONTEXT]\n` +
       `Swarm ID: ${worker.swarmId} | Worker ID: ${worker.workerId} | Role: ${worker.role} | Round: 1/${worker.maxRounds}\n` +
       `${scopeLine}\n` +
-      `Coordination: Use @Chatcmd tools normally. Read/post shared contracts or verdicts via swarm_board(swarmId="${worker.swarmId}"). Keep your final response concise and actionable with exact file paths and verification results.\n` +
+      `CRITICAL ROUTING: Pass routeKey="${worker.workerId}" on EVERY @Chatcmd tool call (do NOT call activity_connect) so your file ownership locks resolve deterministically. Read/post shared contracts or verdicts via swarm_board(swarmId="${worker.swarmId}", routeKey="${worker.workerId}"). Keep your final response concise and actionable.\n` +
       `[/SWARM CONTEXT]\n\n` +
       rawPrompt
     );

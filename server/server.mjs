@@ -1402,7 +1402,7 @@ async function callTool(session, name, args) {
     case 'fs_write_text': {
       const file = workspacePath(args.path);
       const conv = conversationFor(session);
-      swarm.assertFileWriteAllowed(conv?.url, file);
+      swarm.assertFileWriteAllowed(conv?.url, file, args?.routeKey);
       await fsp.mkdir(path.dirname(file), { recursive: true });
       await fsp.writeFile(file, String(args.content ?? ''), 'utf8');
       const st = await fsp.stat(file);
@@ -1441,7 +1441,7 @@ async function callTool(session, name, args) {
       return await devtools.call(name, args, {
         scopeKey,
         allowedToolNames,
-        assertWriteAllowed: file => swarm.assertFileWriteAllowed(conv?.url, file),
+        assertWriteAllowed: file => swarm.assertFileWriteAllowed(conv?.url, file, args?.routeKey),
         dispatchTool: async (toolName, toolArgs) => {
           const safeToolArgs = toolArgs && typeof toolArgs === 'object' ? toolArgs : {};
           const forwardArgs = args?.routeKey ? { ...safeToolArgs, routeKey: args.routeKey } : safeToolArgs;
@@ -1703,7 +1703,7 @@ async function handleMcp(req, res, token, slot = null, profile = 'full') {
         result: {
           protocolVersion: typeof requested === 'string' ? requested : PROTOCOL_FALLBACK,
           capabilities: { tools: { listChanged: false }, resources: {} },
-          serverInfo: { name: 'chatcmd-bridge', version: '0.6.1' },
+          serverInfo: { name: 'chatcmd-bridge', version: '0.6.2' },
           instructions: instructionsForProfile(session.profile)
         }
       });
